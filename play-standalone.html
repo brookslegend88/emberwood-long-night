@@ -1,0 +1,2178 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>EMBERWOOD: The Long Night</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+  html, body { margin: 0; padding: 0; background: #10160e; height: 100%; }
+  body { display: flex; align-items: center; justify-content: center; }
+  #wrap { width: 1280px; max-width: 100vw; }
+  canvas { display: block; width: 100%; height: auto; background: #3f6d35; }
+</style>
+</head>
+<body>
+<div id="wrap"><canvas id="game" width="1280" height="720"></canvas></div>
+<script>
+// EMBERWOOD: The Long Night — configuration (all tuning in one place).
+(function (EW) {
+  EW.CFG = {
+    W: 1280,
+    H: 720,
+    // One cycle is 120s: 60 day, 10 dusk, 40 night, 10 dawn. Three cycles = 6 minutes.
+    CYCLE: { day: 60, dusk: 10, night: 40, dawn: 10 },
+    NIGHTS: 3,
+    PLAYER: { speed: 172, radius: 14 },
+    CAPS: { wood: 15, stone: 10, berry: 10 },
+    CHEST_BONUS: { wood: 10, stone: 6, berry: 6 },
+    // Hunger: drains 0.4/s, so 100 hunger lasts ~250s without food. A berry gives 25.
+    HUNGER_DRAIN: 0.4,
+    BERRY_FOOD: 25,
+    STARVE_DPS: 2,
+    // Warmth: night 1.0/s, rain adds 0.8/s, snow drains 2.2/s. Day sun regens 2/s.
+    WARMTH: { nightDrain: 1.0, rainExtra: 0.8, snowDrain: 2.2, dayRegen: 2.0, fireRate: 6, shelterRate: 4, coldDps: 2.5 },
+    FIRE: { fuelStart: 60, feedSeconds: 25, burnRain: 1.6, burnSnow: 1.3, lightRadius: 140, healRate: 2 },
+    SIGNAL: { lightRadius: 210 },
+    WOLF: {
+      speed: 140, speedNight3: 182, hp: 40, bite: 10, biteCooldown: 1.5,
+      telegraph: 0.7, lungeSpeed: 340, knockback: 130, swingDmg: 15, swingRange: 72,
+      fireRadius: 140, desperateRadius: 60, chewDmg: 12, chewCooldown: 1.0,
+    },
+    BUILD: { range: 140, grid: 34, demolishRefund: 0.5, repairWood: 1, repairAmount: 30 },
+    COSTS: {
+      campfire: { wood: 3, stone: 2 },
+      wall: { wood: 4, stone: 0 },
+      shelter: { wood: 6, stone: 0 },
+      trap: { wood: 3, stone: 1 },
+      chest: { wood: 5, stone: 2 },
+      signal: { wood: 8, stone: 4 },
+    },
+    DURABILITY: { wall: 60, shelter: 80, trap: 40, chest: 50, signal: 100, campfire: 9999 },
+    TRAP: { damage: 25, wear: 20 },
+    GATHER: { range: 62, cooldown: 0.4 },
+    NODES: { treeWood: 3, rockStone: 2, bushBerry: 2 },
+  };
+
+  // Building menu order (keys 1-6).
+  EW.BUILD_ORDER = ['campfire', 'wall', 'shelter', 'trap', 'chest', 'signal'];
+  EW.BUILD_LABEL = {
+    campfire: 'FIRE', wall: 'WALL', shelter: 'SHELTER',
+    trap: 'TRAP', chest: 'CHEST', signal: 'SIGNAL',
+  };
+
+  // Seeded RNG (mulberry32) so ?seed=N reproduces the same clearing.
+  EW.makeRng = function (seed) {
+    let a = seed >>> 0;
+    return function () {
+      a |= 0; a = (a + 0x6D2B79F5) | 0;
+      let t = Math.imul(a ^ (a >>> 15), 1 | a);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
+  };
+  EW.clamp = function (v, lo, hi) { return v < lo ? lo : v > hi ? hi : v; };
+  EW.dist = function (x1, y1, x2, y2) { const dx = x2 - x1, dy = y2 - y1; return Math.sqrt(dx * dx + dy * dy); };
+  EW.lerp = function (a, b, t) { return a + (b - a) * t; };
+})(window.EW = window.EW || {});
+
+</script>
+<script>
+// EMBERWOOD: The Long Night — the clearing: trees, rocks, berry bushes, pond, terrain.
+// All placement is seeded, so ?seed=N always builds the same world.
+(function (EW) {
+  const CFG = EW.CFG;
+
+  EW.createWorld = function (seed) {
+    const rng = EW.makeRng(seed);
+    const world = {
+      seed: seed,
+      pond: { x: 1010, y: 130, rx: 130, ry: 78 },
+      camp: { x: 640, y: 400 },
+      trees: [], rocks: [], bushes: [],
+      leaves: [], moss: [], dirt: [], grassTufts: [],
+    };
+
+    // Scatter terrain dressing first (purely visual).
+    for (let i = 0; i < 260; i++) {
+      world.leaves.push({ x: rng() * CFG.W, y: rng() * CFG.H, r: 2 + rng() * 3.5, rot: rng() * 6.28, hue: rng() });
+    }
+    for (let i = 0; i < 46; i++) {
+      world.moss.push({ x: rng() * CFG.W, y: rng() * CFG.H, rx: 12 + rng() * 30, ry: 8 + rng() * 18 });
+    }
+    for (let i = 0; i < 22; i++) {
+      world.dirt.push({ x: rng() * CFG.W, y: rng() * CFG.H, rx: 18 + rng() * 34, ry: 12 + rng() * 22 });
+    }
+    for (let i = 0; i < 320; i++) {
+      world.grassTufts.push({ x: rng() * CFG.W, y: rng() * CFG.H, h: 4 + rng() * 7, lean: (rng() - 0.5) * 4 });
+    }
+
+    const farFromCamp = (x, y, d) => EW.dist(x, y, world.camp.x, world.camp.y) > d;
+    const inPond = (x, y, pad) => {
+      const dx = (x - world.pond.x) / (world.pond.rx + pad);
+      const dy = (y - world.pond.y) / (world.pond.ry + pad);
+      return dx * dx + dy * dy < 1;
+    };
+    const clearOf = (x, y, r, list) => list.every((n) => EW.dist(x, y, n.x, n.y) > r + n.r + 6);
+
+    // Trees (wood). Keep the camp centre open and the pond clear.
+    let guard = 0;
+    while (world.trees.length < 34 && guard++ < 800) {
+      const x = 30 + rng() * (CFG.W - 60), y = 60 + rng() * (CFG.H - 110);
+      const r = 13 + rng() * 7;
+      if (!farFromCamp(x, y, 130) || inPond(x, y, 24)) continue;
+      if (!clearOf(x, y, r, world.trees)) continue;
+      world.trees.push({ kind: 'tree', x: x, y: y, r: r, amount: CFG.NODES.treeWood, max: CFG.NODES.treeWood, sway: rng() * 6.28, tint: rng() });
+    }
+    // Rocks (stone).
+    guard = 0;
+    while (world.rocks.length < 15 && guard++ < 600) {
+      const x = 30 + rng() * (CFG.W - 60), y = 60 + rng() * (CFG.H - 110);
+      const r = 11 + rng() * 8;
+      if (!farFromCamp(x, y, 110) || inPond(x, y, 18)) continue;
+      if (!clearOf(x, y, r, world.trees) || !clearOf(x, y, r, world.rocks)) continue;
+      world.rocks.push({ kind: 'rock', x: x, y: y, r: r, amount: CFG.NODES.rockStone, max: CFG.NODES.rockStone, rot: rng() * 6.28, tint: rng() });
+    }
+    // Berry bushes.
+    guard = 0;
+    while (world.bushes.length < 12 && guard++ < 600) {
+      const x = 30 + rng() * (CFG.W - 60), y = 60 + rng() * (CFG.H - 110);
+      const r = 12 + rng() * 5;
+      if (!farFromCamp(x, y, 100) || inPond(x, y, 18)) continue;
+      if (!clearOf(x, y, r, world.trees) || !clearOf(x, y, r, world.rocks) || !clearOf(x, y, r, world.bushes)) continue;
+      world.bushes.push({ kind: 'bush', x: x, y: y, r: r, amount: CFG.NODES.bushBerry, max: CFG.NODES.bushBerry, tint: rng() });
+    }
+    return world;
+  };
+
+  // Dawn regrowth: berries come back, trees and rocks partly replenish.
+  EW.regrowAtDawn = function (world) {
+    world.bushes.forEach((b) => { b.amount = b.max; });
+    world.trees.forEach((t) => { t.amount = Math.min(t.max, t.amount + 1); });
+    world.rocks.forEach((r) => { r.amount = Math.min(r.max, r.amount + 1); });
+  };
+
+  EW.allNodes = function (world) {
+    return world.trees.concat(world.rocks, world.bushes);
+  };
+
+  EW.nodeAt = function (world, x, y, range) {
+    let best = null, bestD = range;
+    EW.allNodes(world).forEach((n) => {
+      if (n.amount <= 0) return;
+      const d = EW.dist(x, y, n.x, n.y) - n.r;
+      if (d < bestD) { bestD = d; best = n; }
+    });
+    return best;
+  };
+
+  EW.inPond = function (world, x, y, pad) {
+    const dx = (x - world.pond.x) / (world.pond.rx + (pad || 0));
+    const dy = (y - world.pond.y) / (world.pond.ry + (pad || 0));
+    return dx * dx + dy * dy < 1;
+  };
+
+  // True when a circle of radius r at (x,y) is blocked by terrain or a node.
+  EW.terrainBlocked = function (world, x, y, r) {
+    if (x < r + 8 || x > CFG.W - r - 8 || y < r + 40 || y > CFG.H - r - 8) return true;
+    if (EW.inPond(world, x, y, 2)) return true;
+    const nodes = EW.allNodes(world);
+    for (let i = 0; i < nodes.length; i++) {
+      if (EW.dist(x, y, nodes[i].x, nodes[i].y) < r + nodes[i].r * 0.8) return true;
+    }
+    return false;
+  };
+})(window.EW = window.EW || {});
+
+</script>
+<script>
+// EMBERWOOD: The Long Night — the clock: day/night cycle and weather per night.
+(function (EW) {
+  const CFG = EW.CFG;
+
+  EW.createClock = function () {
+    return { t: 0, cycle: 0, phase: 'day', phaseT: 0, weather: 'clear', night: 1, dawned: 0 };
+  };
+
+  // Advance the clock by dt seconds. Returns events that happened this step.
+  EW.tickClock = function (clock, dt) {
+    const events = [];
+    const C = CFG.CYCLE;
+    const total = C.day + C.dusk + C.night + C.dawn;
+    const prevPhase = clock.phase;
+    const prevCycle = clock.cycle;
+    clock.t += dt;
+    clock.cycle = Math.floor(clock.t / total);
+    const inCycle = clock.t - clock.cycle * total;
+    let phase, phaseT;
+    if (inCycle < C.day) { phase = 'day'; phaseT = inCycle / C.day; }
+    else if (inCycle < C.day + C.dusk) { phase = 'dusk'; phaseT = (inCycle - C.day) / C.dusk; }
+    else if (inCycle < C.day + C.dusk + C.night) { phase = 'night'; phaseT = (inCycle - C.day - C.dusk) / C.night; }
+    else { phase = 'dawn'; phaseT = (inCycle - C.day - C.dusk - C.night) / C.dawn; }
+    clock.phase = phase;
+    clock.phaseT = phaseT;
+    // Night number is 1-based: cycle 0 is night 1, cycle 1 is night 2, cycle 2 is night 3.
+    clock.night = Math.min(CFG.NIGHTS, clock.cycle + 1);
+    // Weather follows the night: clear, heavy rain, snowstorm. Day 3 is overcast.
+    if (phase === 'night') {
+      clock.weather = clock.night === 1 ? 'clear' : clock.night === 2 ? 'rain' : 'snow';
+    } else if (clock.cycle === 2 && phase === 'day') {
+      clock.weather = 'overcast';
+    } else if (phase === 'day' || phase === 'dawn') {
+      clock.weather = 'clear';
+    }
+    if (phase !== prevPhase) events.push({ type: 'phase', from: prevPhase, to: phase, night: clock.night });
+    if (clock.cycle !== prevCycle) events.push({ type: 'cycle', cycle: clock.cycle });
+    if (phase === 'dawn' && clock.dawned < clock.cycle + 1) {
+      clock.dawned = clock.cycle + 1;
+      events.push({ type: 'dawn', cycle: clock.cycle });
+    }
+    return events;
+  };
+
+  EW.isNight = function (clock) { return clock.phase === 'night'; };
+  EW.isDay = function (clock) { return clock.phase === 'day' || clock.phase === 'dawn'; };
+
+  // 0..1 darkness for lighting: 0 bright day, 1 deep night.
+  EW.darkness = function (clock) {
+    if (clock.phase === 'day') return clock.cycle === 2 ? 0.18 : 0;
+    if (clock.phase === 'dusk') return 0.45 * clock.phaseT + 0.05;
+    if (clock.phase === 'night') return clock.weather === 'rain' ? 0.92 : clock.weather === 'snow' ? 0.8 : 0.85;
+    return 0.45 * (1 - clock.phaseT); // dawn lightens
+  };
+
+  // Fuel burn multiplier for the campfire in the current weather.
+  EW.fuelBurn = function (clock) {
+    if (clock.weather === 'rain') return CFG.FIRE.burnRain;
+    if (clock.weather === 'snow') return CFG.FIRE.burnSnow;
+    return 1;
+  };
+})(window.EW = window.EW || {});
+
+</script>
+<script>
+// EMBERWOOD: The Long Night — procedural WebAudio sounds. No audio files.
+(function (EW) {
+  const S = {
+    ctx: null, master: null, muted: false, rainNode: null, crackleTimer: 0,
+  };
+  EW.Sound = S;
+
+  S.ensure = function () {
+    if (S.ctx) { if (S.ctx.state === 'suspended') S.ctx.resume(); return; }
+    try {
+      const AC = window.AudioContext || window.webkitAudioContext;
+      S.ctx = new AC();
+      S.master = S.ctx.createGain();
+      S.master.gain.value = 0.5;
+      S.master.connect(S.ctx.destination);
+    } catch (e) { S.ctx = null; }
+  };
+
+  S.toggleMute = function () {
+    S.muted = !S.muted;
+    if (S.master) S.master.gain.value = S.muted ? 0 : 0.5;
+    return S.muted;
+  };
+
+  function tone(freq, dur, type, vol, slideTo) {
+    if (!S.ctx || S.muted) return;
+    const t = S.ctx.currentTime;
+    const o = S.ctx.createOscillator(), g = S.ctx.createGain();
+    o.type = type || 'sine';
+    o.frequency.setValueAtTime(freq, t);
+    if (slideTo) o.frequency.exponentialRampToValueAtTime(Math.max(20, slideTo), t + dur);
+    g.gain.setValueAtTime(vol || 0.2, t);
+    g.gain.exponentialRampToValueAtTime(0.001, t + dur);
+    o.connect(g); g.connect(S.master);
+    o.start(t); o.stop(t + dur + 0.02);
+  }
+
+  function noiseBurst(dur, vol, filterFreq, type) {
+    if (!S.ctx || S.muted) return;
+    const t = S.ctx.currentTime;
+    const len = Math.max(1, Math.floor(S.ctx.sampleRate * dur));
+    const buf = S.ctx.createBuffer(1, len, S.ctx.sampleRate);
+    const d = buf.getChannelData(0);
+    for (let i = 0; i < len; i++) d[i] = (Math.random() * 2 - 1) * (1 - i / len);
+    const src = S.ctx.createBufferSource();
+    src.buffer = buf;
+    const f = S.ctx.createBiquadFilter();
+    f.type = type || 'lowpass'; f.frequency.value = filterFreq || 800;
+    const g = S.ctx.createGain();
+    g.gain.setValueAtTime(vol || 0.25, t);
+    g.gain.exponentialRampToValueAtTime(0.001, t + dur);
+    src.connect(f); f.connect(g); g.connect(S.master);
+    src.start(t);
+  }
+
+  S.click = function () { tone(660, 0.06, 'square', 0.08); };
+  S.gather = function () { tone(190, 0.09, 'triangle', 0.25, 120); noiseBurst(0.06, 0.15, 1200, 'bandpass'); };
+  S.eat = function () { tone(320, 0.07, 'sine', 0.2, 240); setTimeout(() => tone(280, 0.08, 'sine', 0.18, 200), 90); };
+  S.build = function () { noiseBurst(0.09, 0.3, 500); tone(140, 0.12, 'sine', 0.25, 90); };
+  S.swing = function () { noiseBurst(0.14, 0.18, 2400, 'bandpass'); };
+  S.hit = function () { tone(110, 0.12, 'square', 0.22, 70); noiseBurst(0.08, 0.2, 900); };
+  S.bite = function () { tone(90, 0.18, 'sawtooth', 0.3, 55); noiseBurst(0.12, 0.25, 600); };
+  S.growl = function () { tone(65, 0.7, 'sawtooth', 0.16, 48); tone(98, 0.7, 'sawtooth', 0.08, 70); };
+  S.trap = function () { tone(520, 0.05, 'square', 0.2, 900); noiseBurst(0.1, 0.25, 2000, 'highpass'); };
+  S.wolfDie = function () { tone(420, 0.35, 'sawtooth', 0.16, 120); };
+  S.fireLit = function () { noiseBurst(0.25, 0.2, 3000, 'highpass'); tone(220, 0.2, 'sine', 0.12, 330); };
+  S.win = function () { [523, 659, 784, 1047].forEach((f, i) => setTimeout(() => tone(f, 0.35, 'sine', 0.2), i * 160)); };
+  S.lose = function () { [330, 262, 196, 131].forEach((f, i) => setTimeout(() => tone(f, 0.4, 'triangle', 0.2), i * 200)); };
+  S.dawn = function () { tone(392, 0.3, 'sine', 0.12, 523); setTimeout(() => tone(523, 0.4, 'sine', 0.12), 180); };
+
+  // Gentle looping rain: filtered noise, started/stopped by the game.
+  S.setRain = function (on) {
+    if (!S.ctx) return;
+    if (on && !S.rainNode) {
+      const len = S.ctx.sampleRate * 2;
+      const buf = S.ctx.createBuffer(1, len, S.ctx.sampleRate);
+      const d = buf.getChannelData(0);
+      for (let i = 0; i < len; i++) d[i] = Math.random() * 2 - 1;
+      const src = S.ctx.createBufferSource();
+      src.buffer = buf; src.loop = true;
+      const f = S.ctx.createBiquadFilter();
+      f.type = 'bandpass'; f.frequency.value = 1400; f.Q.value = 0.4;
+      const g = S.ctx.createGain(); g.gain.value = S.muted ? 0 : 0.05;
+      src.connect(f); f.connect(g); g.connect(S.master);
+      src.start();
+      S.rainNode = { src: src, gain: g };
+    } else if (!on && S.rainNode) {
+      try { S.rainNode.src.stop(); } catch (e) {}
+      S.rainNode = null;
+    }
+  };
+
+  // Occasional fire crackle pops while a fire is lit.
+  S.crackle = function (dt) {
+    if (!S.ctx || S.muted) return;
+    S.crackleTimer -= dt;
+    if (S.crackleTimer <= 0) {
+      S.crackleTimer = 0.15 + Math.random() * 0.5;
+      noiseBurst(0.03, 0.05 + Math.random() * 0.06, 3500, 'highpass');
+    }
+  };
+})(window.EW = window.EW || {});
+
+</script>
+<script>
+// EMBERWOOD: The Long Night — keyboard and mouse input, build selection.
+(function (EW) {
+  const I = {
+    keys: {}, pressed: {}, mouse: { x: 0, y: 0, clicked: false },
+    buildIndex: 0, wallVertical: false,
+  };
+  EW.Input = I;
+
+  I.attach = function (canvas, onFirstGesture) {
+    let gestured = false;
+    const gesture = () => { if (!gestured) { gestured = true; if (onFirstGesture) onFirstGesture(); } };
+    window.addEventListener('keydown', (e) => {
+      gesture();
+      const k = e.key.length === 1 ? e.key.toLowerCase() : e.key;
+      if (!I.keys[k]) I.pressed[k] = true;
+      I.keys[k] = true;
+      if ([' ', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight'].indexOf(e.key) >= 0) e.preventDefault();
+      if (k >= '1' && k <= '6') I.buildIndex = Number(k) - 1;
+      if (k === 'b') I.buildIndex = (I.buildIndex + 1) % 6;
+      if (k === 'r') I.wallVertical = !I.wallVertical;
+    });
+    window.addEventListener('keyup', (e) => {
+      const k = e.key.length === 1 ? e.key.toLowerCase() : e.key;
+      I.keys[k] = false;
+    });
+    canvas.addEventListener('mousedown', (e) => {
+      gesture();
+      const r = canvas.getBoundingClientRect();
+      I.mouse.x = (e.clientX - r.left) * (canvas.width / r.width);
+      I.mouse.y = (e.clientY - r.top) * (canvas.height / r.height);
+      I.mouse.clicked = true;
+    });
+    window.addEventListener('blur', () => { I.keys = {}; });
+  };
+
+  I.down = function (k) { return !!I.keys[k]; };
+  // Edge-triggered: true once per key press, then cleared at end of frame.
+  I.hit = function (k) { return !!I.pressed[k]; };
+  I.endFrame = function () { I.pressed = {}; I.mouse.clicked = false; };
+
+  I.moveVec = function () {
+    let x = 0, y = 0;
+    if (I.down('a') || I.down('ArrowLeft')) x -= 1;
+    if (I.down('d') || I.down('ArrowRight')) x += 1;
+    if (I.down('w') || I.down('ArrowUp')) y -= 1;
+    if (I.down('s') || I.down('ArrowDown')) y += 1;
+    if (x !== 0 && y !== 0) { x *= 0.7071; y *= 0.7071; }
+    return { x: x, y: y };
+  };
+
+  I.selectedBuild = function () { return EW.BUILD_ORDER[I.buildIndex]; };
+})(window.EW = window.EW || {});
+
+</script>
+<script>
+// EMBERWOOD: The Long Night — the survivor: movement, gathering, eating, stats.
+// The starvation exploit fix lives here: fire heals health and warmth ONLY while hunger > 0.
+(function (EW) {
+  const CFG = EW.CFG;
+
+  EW.createPlayer = function (world) {
+    return {
+      x: world.camp.x, y: world.camp.y + 40, r: CFG.PLAYER.radius,
+      hp: 100, hunger: 100, warmth: 100,
+      inv: { wood: 0, stone: 0, berry: 0 },
+      face: 1, moving: false, walkT: 0, swingT: 0, swingCd: 0,
+      gatherCd: 0, shiver: 0, lastDamage: 0,
+    };
+  };
+
+  EW.caps = function (game) {
+    const chests = game.buildings.filter((b) => b.kind === 'chest').length;
+    return {
+      wood: CFG.CAPS.wood + chests * CFG.CHEST_BONUS.wood,
+      stone: CFG.CAPS.stone + chests * CFG.CHEST_BONUS.stone,
+      berry: CFG.CAPS.berry + chests * CFG.CHEST_BONUS.berry,
+    };
+  };
+
+  EW.addResource = function (game, kind, n) {
+    const caps = EW.caps(game);
+    const p = game.player;
+    const room = caps[kind] - p.inv[kind];
+    const got = Math.min(n, Math.max(0, room));
+    p.inv[kind] += got;
+    return got;
+  };
+
+  EW.movePlayer = function (game, dt) {
+    const p = game.player;
+    const v = EW.Input.moveVec();
+    p.moving = v.x !== 0 || v.y !== 0;
+    if (p.moving) {
+      p.walkT += dt * 10;
+      p.face = v.x !== 0 ? (v.x > 0 ? 1 : -1) : p.face;
+      const sp = CFG.PLAYER.speed * dt;
+      const nx = p.x + v.x * sp, ny = p.y + v.y * sp;
+      // Axis-separated collision so the player slides along obstacles.
+      if (!EW.blockedAt(game, nx, p.y, p.r)) p.x = nx;
+      if (!EW.blockedAt(game, p.x, ny, p.r)) p.y = ny;
+      p.x = EW.clamp(p.x, 16, CFG.W - 16);
+      p.y = EW.clamp(p.y, 56, CFG.H - 16);
+    }
+    if (p.swingCd > 0) p.swingCd -= dt;
+    if (p.swingT > 0) p.swingT -= dt;
+    if (p.gatherCd > 0) p.gatherCd -= dt;
+  };
+
+  // Gather / feed fire / repair share the E key. Repair beats feeding, feeding beats gathering.
+  EW.contextAction = function (game) {
+    const p = game.player;
+    if (p.gatherCd > 0) return null;
+    const b = EW.nearestBuilding(game, p.x, p.y, 70);
+    if (b && b.kind !== 'campfire' && b.kind !== 'signal' && b.durability < EW.CFG.DURABILITY[b.kind]) {
+      return { type: 'repair', building: b };
+    }
+    const fire = EW.nearestFire(game, p.x, p.y, 70);
+    if (fire) return { type: 'feed', building: fire };
+    const node = EW.nodeAt(game.world, p.x, p.y, CFG.GATHER.range);
+    if (node) return { type: 'gather', node: node };
+    return null;
+  };
+
+  EW.doContextAction = function (game) {
+    const p = game.player;
+    const act = EW.contextAction(game);
+    if (!act) return null;
+    p.gatherCd = CFG.GATHER.cooldown;
+    if (act.type === 'repair') {
+      if (p.inv.wood < CFG.BUILD.repairWood) { game.toast = 'Need 1 wood to repair'; return act; }
+      p.inv.wood -= CFG.BUILD.repairWood;
+      act.building.durability = Math.min(EW.CFG.DURABILITY[act.building.kind], act.building.durability + CFG.BUILD.repairAmount);
+      game.toast = 'Repaired +' + CFG.BUILD.repairAmount;
+      EW.Sound.build();
+      game.fx.push({ kind: 'poof', x: act.building.x, y: act.building.y, t: 0 });
+      return act;
+    }
+    if (act.type === 'feed') {
+      if (p.inv.wood < 1) { game.toast = 'Need wood to feed the fire'; return act; }
+      p.inv.wood -= 1;
+      act.building.fuel = Math.min(240, act.building.fuel + CFG.FIRE.feedSeconds);
+      act.building.lit = true;
+      game.toast = 'Fire fed +' + CFG.FIRE.feedSeconds + 's';
+      EW.Sound.fireLit();
+      return act;
+    }
+    // gather
+    const node = act.node;
+    const kind = node.kind === 'tree' ? 'wood' : node.kind === 'rock' ? 'stone' : 'berry';
+    const got = EW.addResource(game, kind, 1);
+    if (got > 0) {
+      node.amount -= 1;
+      game.fx.push({ kind: 'float', x: node.x, y: node.y - 14, text: '+1 ' + kind, t: 0 });
+      EW.Sound.gather();
+    } else {
+      game.toast = 'Pockets full — build a chest';
+    }
+    return act;
+  };
+
+  EW.eatBerry = function (game) {
+    const p = game.player;
+    if (p.inv.berry <= 0) { game.toast = 'No berries — gather from bushes'; return false; }
+    p.inv.berry -= 1;
+    p.hunger = Math.min(100, p.hunger + CFG.BERRY_FOOD);
+    EW.Sound.eat();
+    game.fx.push({ kind: 'float', x: p.x, y: p.y - 22, text: '+' + CFG.BERRY_FOOD + ' food', t: 0 });
+    return true;
+  };
+
+  EW.swingStick = function (game) {
+    const p = game.player;
+    if (p.swingCd > 0) return false;
+    p.swingCd = 0.45; p.swingT = 0.28;
+    EW.Sound.swing();
+    const range = CFG.WOLF.swingRange;
+    let hitAny = false;
+    game.wolves.forEach((w) => {
+      if (w.state === 'gone') return;
+      if (EW.dist(p.x, p.y, w.x, w.y) < range + 18) {
+        const dx = w.x - p.x, dy = w.y - p.y;
+        const d = Math.max(1, Math.sqrt(dx * dx + dy * dy));
+        w.x += (dx / d) * CFG.WOLF.knockback;
+        w.y += (dy / d) * CFG.WOLF.knockback;
+        w.hp -= CFG.WOLF.swingDmg;
+        w.hurtT = 0.4; w.state = 'flee'; w.fleeT = 1.2;
+        hitAny = true;
+        game.fx.push({ kind: 'float', x: w.x, y: w.y - 18, text: '-' + CFG.WOLF.swingDmg, t: 0 });
+        if (w.hp <= 0) { w.state = 'gone'; EW.Sound.wolfDie(); game.fx.push({ kind: 'poof', x: w.x, y: w.y, t: 0 }); }
+      }
+    });
+    if (hitAny) EW.Sound.hit();
+    return hitAny;
+  };
+
+  // Hunger, warmth and health. Fire warmth/healing apply ONLY while hunger > 0
+  // (the starvation fix: a starving player by the fire still loses health).
+  EW.tickStats = function (game, dt) {
+    const p = game.player;
+    const clock = game.clock;
+    p.hunger = Math.max(0, p.hunger - CFG.HUNGER_DRAIN * dt);
+    if (p.hunger <= 0) p.hp -= CFG.STARVE_DPS * dt;
+
+    let warmRate = 0;
+    if (EW.isNight(clock)) {
+      warmRate -= CFG.WARMTH.nightDrain;
+      if (clock.weather === 'rain') warmRate -= CFG.WARMTH.rainExtra;
+      if (clock.weather === 'snow') warmRate -= (CFG.WARMTH.snowDrain - CFG.WARMTH.nightDrain);
+    } else {
+      warmRate += CFG.WARMTH.dayRegen;
+    }
+    const nearFire = EW.nearestLitFire(game, p.x, p.y, CFG.FIRE.lightRadius);
+    const inShelter = EW.inShelter(game, p.x, p.y);
+    if (nearFire && p.hunger > 0) warmRate += CFG.WARMTH.fireRate;
+    if (inShelter) {
+      warmRate += CFG.WARMTH.shelterRate;
+      if (clock.weather === 'rain') warmRate += CFG.WARMTH.rainExtra; // shelter blocks the rain penalty
+    }
+    p.warmth = EW.clamp(p.warmth + warmRate * dt, 0, 100);
+    if (p.warmth <= 0) p.hp -= CFG.WARMTH.coldDps * dt;
+    if (nearFire && p.hunger > 0 && p.hp < 100) p.hp = Math.min(100, p.hp + CFG.FIRE.healRate * dt);
+    p.hp = EW.clamp(p.hp, 0, 100);
+    p.shiver = p.warmth < 30 ? 1 : 0;
+  };
+})(window.EW = window.EW || {});
+
+</script>
+<script>
+// EMBERWOOD: The Long Night — wolves: stalk, telegraph, lunge, bite, flee.
+(function (EW) {
+  const CFG = EW.CFG;
+
+  EW.createWolf = function (game, index, night) {
+    const rng = EW.makeRng(game.seed * 31 + index * 7 + night * 13 + 5);
+    const angle = rng() * Math.PI * 2;
+    const r = 420 + rng() * 120;
+    return {
+      x: EW.clamp(640 + Math.cos(angle) * r, 40, CFG.W - 40),
+      y: EW.clamp(360 + Math.sin(angle) * r * 0.6, 70, CFG.H - 40),
+      r: 13, hp: CFG.WOLF.hp, state: 'lurk', stateT: 0,
+      windupT: 0, biteCd: 0, fleeT: 0, hurtT: 0, chewCd: 0,
+      vx: 0, vy: 0, face: -1, night: night, seed: rng() * 10,
+    };
+  };
+
+  EW.wolfCountForNight = function (night) { return night; }; // 1, 2, then 3 wolves
+
+  EW.spawnNightWolves = function (game, night) {
+    const n = EW.wolfCountForNight(night);
+    for (let i = game.wolves.length; i < n; i++) game.wolves.push(EW.createWolf(game, i, night));
+  };
+
+  EW.updateWolf = function (game, w, dt) {
+    const p = game.player;
+    const clock = game.clock;
+    if (w.state === 'gone') return;
+    if (w.hurtT > 0) w.hurtT -= dt;
+    if (w.biteCd > 0) w.biteCd -= dt;
+    if (w.chewCd > 0) w.chewCd -= dt;
+    w.stateT += dt;
+
+    const d = EW.dist(w.x, w.y, p.x, p.y);
+    const speed = w.night >= 3 ? CFG.WOLF.speedNight3 : CFG.WOLF.speed;
+    const fireR = w.night >= 3 ? CFG.WOLF.desperateRadius : CFG.WOLF.fireRadius;
+    const litFire = EW.nearestLitFire(game, w.x, w.y, 9999);
+    const inFirelight = litFire && EW.dist(w.x, w.y, litFire.x, litFire.y) < fireR + 20;
+
+    // Dawn sends every wolf home.
+    if (clock.phase === 'dawn' && w.state !== 'flee') { w.state = 'flee'; w.fleeT = 3; }
+
+    if (w.state === 'lurk') {
+      // Circle the edge while it is still light out.
+      if (clock.phase === 'night') { w.state = 'stalk'; w.stateT = 0; }
+      else {
+        const cx = 640, cy = 360;
+        const a = Math.atan2(w.y - cy, w.x - cx) + dt * 0.15;
+        w.x = EW.clamp(cx + Math.cos(a) * 430, 40, CFG.W - 40);
+        w.y = EW.clamp(cy + Math.sin(a) * 260, 70, CFG.H - 40);
+      }
+      return;
+    }
+
+    if (w.state === 'flee') {
+      w.fleeT -= dt;
+      const cx = 640, cy = 360;
+      const dx = w.x - cx, dy = w.y - cy, len = Math.max(1, Math.sqrt(dx * dx + dy * dy));
+      EW.moveWolf(game, w, (dx / len) * speed * 1.1 * dt, (dy / len) * speed * 1.1 * dt);
+      if (w.fleeT <= 0) {
+        if (clock.phase === 'night') { w.state = 'stalk'; w.stateT = 0; }
+        else if (EW.dist(w.x, w.y, cx, cy) > 400) { w.state = 'lurk'; w.stateT = 0; }
+        else w.fleeT = 0.5;
+      }
+      return;
+    }
+
+    if (w.state === 'windup') {
+      // The telegraph: crouched, eyes flaring, red ring. Then lunge.
+      w.windupT -= dt;
+      if (w.windupT <= 0) {
+        w.state = 'lunge'; w.stateT = 0;
+        const dx = p.x - w.x, dy = p.y - w.y, len = Math.max(1, Math.sqrt(dx * dx + dy * dy));
+        w.vx = (dx / len) * CFG.WOLF.lungeSpeed; w.vy = (dy / len) * CFG.WOLF.lungeSpeed;
+      }
+      return;
+    }
+
+    if (w.state === 'lunge') {
+      EW.moveWolf(game, w, w.vx * dt, w.vy * dt);
+      if (EW.dist(w.x, w.y, p.x, p.y) < p.r + w.r + 4) {
+        if (w.biteCd <= 0) {
+          p.hp = Math.max(0, p.hp - CFG.WOLF.bite);
+          p.lastDamage = game.time;
+          w.biteCd = CFG.WOLF.biteCooldown;
+          EW.Sound.bite();
+          game.fx.push({ kind: 'float', x: p.x, y: p.y - 24, text: '-' + CFG.WOLF.bite, t: 0 });
+        }
+        w.state = 'stalk'; w.stateT = 0;
+      } else if (w.stateT > 0.9) { w.state = 'stalk'; w.stateT = 0; }
+      return;
+    }
+
+    // stalk: close in, but never walk into firelight unless desperate (night 3).
+    if (d < 150 && w.biteCd <= 0 && !inFirelight) {
+      w.state = 'windup'; w.windupT = CFG.WOLF.telegraph; w.stateT = 0;
+      EW.Sound.growl();
+      return;
+    }
+    if (d > 90) {
+      let tx = p.x, ty = p.y;
+      if (litFire) {
+        const fd = EW.dist(tx, ty, litFire.x, litFire.y);
+        if (fd < fireR) {
+          // Aim for the edge of the firelight instead of through it.
+          const a = Math.atan2(ty - litFire.y, tx - litFire.x);
+          tx = litFire.x + Math.cos(a) * (fireR + 30);
+          ty = litFire.y + Math.sin(a) * (fireR + 30);
+        }
+      }
+      const dx = tx - w.x, dy = ty - w.y, len = Math.max(1, Math.sqrt(dx * dx + dy * dy));
+      const step = Math.min(len, speed * dt);
+      const mx = (dx / len) * step, my = (dy / len) * step;
+      if (!EW.moveWolf(game, w, mx, my)) {
+        // Blocked: chew the wall in the way, or sidestep around the obstacle.
+        const wall = EW.wallNear(game, w.x + mx, w.y + my, 26);
+        if (wall && w.chewCd <= 0) {
+          wall.durability -= CFG.WOLF.chewDmg;
+          w.chewCd = CFG.WOLF.chewCooldown;
+          EW.Sound.hit();
+          game.fx.push({ kind: 'float', x: wall.x, y: wall.y - 16, text: 'crack', t: 0 });
+          if (wall.durability <= 0) EW.removeBuilding(game, wall);
+        } else {
+          EW.moveWolf(game, w, -my * 0.9, mx * 0.9);
+        }
+      }
+      w.face = dx >= 0 ? 1 : -1;
+    }
+  };
+
+  // Move a wolf with terrain/building collision. Returns false when blocked.
+  EW.moveWolf = function (game, w, mx, my) {
+    const nx = w.x + mx, ny = w.y + my;
+    if (EW.blockedAt(game, nx, w.y, w.r)) return false;
+    if (EW.blockedAt(game, w.x, ny, w.r)) return false;
+    w.x = EW.clamp(nx, 20, CFG.W - 20);
+    w.y = EW.clamp(ny, 60, CFG.H - 20);
+    return true;
+  };
+})(window.EW = window.EW || {});
+
+</script>
+<script>
+// EMBERWOOD: The Long Night — buildings: placement, snapping, fuel, repair, demolish.
+(function (EW) {
+  const CFG = EW.CFG;
+
+  EW.createBuilding = function (kind, x, y, vertical) {
+    const b = { kind: kind, x: x, y: y, vertical: !!vertical, durability: CFG.DURABILITY[kind], fuel: 0, lit: false, born: 0 };
+    if (kind === 'campfire') { b.fuel = CFG.FIRE.fuelStart; b.lit = true; }
+    if (kind === 'signal') { b.fuel = 90; b.lit = true; }
+    return b;
+  };
+
+  EW.buildingSize = function (b) {
+    if (b.kind === 'wall') return b.vertical ? { w: 18, h: 68 } : { w: 68, h: 18 };
+    if (b.kind === 'shelter') return { w: 96, h: 62 };
+    if (b.kind === 'campfire' || b.kind === 'signal') return { w: 44, h: 44 };
+    if (b.kind === 'trap') return { w: 40, h: 40 };
+    return { w: 44, h: 36 }; // chest
+  };
+
+  EW.canAfford = function (game, kind) {
+    const c = CFG.COSTS[kind];
+    return game.player.inv.wood >= c.wood && game.player.inv.stone >= c.stone;
+  };
+
+  EW.payCost = function (game, kind) {
+    const c = CFG.COSTS[kind];
+    game.player.inv.wood -= c.wood;
+    game.player.inv.stone -= c.stone;
+  };
+
+  // Ghost preview for the selected building at the mouse (or in front of the player).
+  EW.ghostSpot = function (game) {
+    const p = game.player;
+    const kind = EW.Input.selectedBuild();
+    const mx = EW.Input.mouse.x || p.x + 60 * p.face;
+    const my = EW.Input.mouse.y || p.y;
+    let x = mx, y = my;
+    if (kind === 'wall') {
+      x = Math.round(x / CFG.BUILD.grid) * CFG.BUILD.grid;
+      y = Math.round(y / CFG.BUILD.grid) * CFG.BUILD.grid;
+      // Snap to the end of a nearby wall so walls join without overlapping.
+      const near = EW.nearestBuilding(game, x, y, 60);
+      if (near && near.kind === 'wall') {
+        const s = EW.buildingSize(near);
+        const ns = EW.buildingSize({ kind: 'wall', vertical: EW.Input.wallVertical });
+        if (!near.vertical && !EW.Input.wallVertical) {
+          x = near.x + (x >= near.x ? s.w / 2 + ns.w / 2 : -(s.w / 2 + ns.w / 2));
+          y = near.y;
+        } else if (near.vertical && EW.Input.wallVertical) {
+          y = near.y + (y >= near.y ? s.h / 2 + ns.h / 2 : -(s.h / 2 + ns.h / 2));
+          x = near.x;
+        }
+      }
+    }
+    return { kind: kind, x: EW.clamp(x, 30, CFG.W - 30), y: EW.clamp(y, 70, CFG.H - 30), vertical: EW.Input.wallVertical };
+  };
+
+  EW.spotValid = function (game, spot) {
+    const p = game.player;
+    if (spot.kind === 'signal') {
+      if (game.clock.night < 3 || game.clock.phase === 'day') return { ok: false, why: 'Signal fire is for night 3' };
+      if (game.buildings.some((b) => b.kind === 'signal')) return { ok: false, why: 'Only one signal fire' };
+    }
+    if (EW.dist(spot.x, spot.y, p.x, p.y) > CFG.BUILD.range) return { ok: false, why: 'Too far — build near yourself' };
+    if (EW.inPond(game.world, spot.x, spot.y, 6)) return { ok: false, why: 'Too wet to build here' };
+    const size = EW.buildingSize(spot);
+    for (let i = 0; i < game.buildings.length; i++) {
+      const b = game.buildings[i], bs = EW.buildingSize(b);
+      if (Math.abs(spot.x - b.x) < (size.w + bs.w) / 2 - 2 && Math.abs(spot.y - b.y) < (size.h + bs.h) / 2 - 2) {
+        return { ok: false, why: 'No room here' };
+      }
+    }
+    const nodes = EW.allNodes(game.world);
+    for (let i = 0; i < nodes.length; i++) {
+      if (EW.dist(spot.x, spot.y, nodes[i].x, nodes[i].y) < size.w / 2 + nodes[i].r * 0.7) {
+        return { ok: false, why: 'Blocked by nature' };
+      }
+    }
+    if (!EW.canAfford(game, spot.kind)) return { ok: false, why: 'Not enough resources' };
+    return { ok: true, why: '' };
+  };
+
+  EW.tryBuild = function (game) {
+    const spot = EW.ghostSpot(game);
+    const check = EW.spotValid(game, spot);
+    if (!check.ok) { game.toast = check.why; return null; }
+    EW.payCost(game, spot.kind);
+    const b = EW.createBuilding(spot.kind, spot.x, spot.y, spot.vertical);
+    b.born = game.time;
+    game.buildings.push(b);
+    EW.Sound.build();
+    game.fx.push({ kind: 'poof', x: spot.x, y: spot.y, t: 0 });
+    game.toast = EW.BUILD_LABEL[spot.kind] + ' built';
+    if (spot.kind === 'campfire' || spot.kind === 'signal') EW.Sound.fireLit();
+    if (spot.kind === 'signal') game.signalLit = true;
+    return b;
+  };
+
+  EW.nearestBuilding = function (game, x, y, range) {
+    let best = null, bestD = range;
+    game.buildings.forEach((b) => {
+      const d = EW.dist(x, y, b.x, b.y);
+      if (d < bestD) { bestD = d; best = b; }
+    });
+    return best;
+  };
+
+  EW.nearestFire = function (game, x, y, range) {
+    let best = null, bestD = range;
+    game.buildings.forEach((b) => {
+      if (b.kind !== 'campfire' && b.kind !== 'signal') return;
+      const d = EW.dist(x, y, b.x, b.y);
+      if (d < bestD) { bestD = d; best = b; }
+    });
+    return best;
+  };
+
+  EW.nearestLitFire = function (game, x, y, range) {
+    let best = null, bestD = range;
+    game.buildings.forEach((b) => {
+      if ((b.kind !== 'campfire' && b.kind !== 'signal') || !b.lit) return;
+      const d = EW.dist(x, y, b.x, b.y);
+      if (d < bestD) { bestD = d; best = b; }
+    });
+    return best;
+  };
+
+  EW.inShelter = function (game, x, y) {
+    return game.buildings.some((b) => {
+      if (b.kind !== 'shelter') return false;
+      const s = EW.buildingSize(b);
+      return Math.abs(x - b.x) < s.w / 2 && Math.abs(y - b.y) < s.h / 2;
+    });
+  };
+
+  EW.wallNear = function (game, x, y, range) {
+    let best = null, bestD = range;
+    game.buildings.forEach((b) => {
+      if (b.kind !== 'wall') return;
+      const d = EW.dist(x, y, b.x, b.y);
+      if (d < bestD) { bestD = d; best = b; }
+    });
+    return best;
+  };
+
+  EW.removeBuilding = function (game, b) {
+    const i = game.buildings.indexOf(b);
+    if (i >= 0) game.buildings.splice(i, 1);
+  };
+
+  EW.demolishNearest = function (game) {
+    const p = game.player;
+    const b = EW.nearestBuilding(game, p.x, p.y, 80);
+    if (!b) { game.toast = 'Nothing to demolish nearby'; return false; }
+    const c = CFG.COSTS[b.kind];
+    game.player.inv.wood += Math.floor(c.wood * CFG.BUILD.demolishRefund);
+    game.player.inv.stone += Math.floor(c.stone * CFG.BUILD.demolishRefund);
+    EW.removeBuilding(game, b);
+    EW.Sound.build();
+    game.fx.push({ kind: 'poof', x: b.x, y: b.y, t: 0 });
+    game.toast = EW.BUILD_LABEL[b.kind] + ' demolished (half refunded)';
+    return true;
+  };
+
+  // Per-frame building upkeep: fuel burn, trap triggers, broken cleanup.
+  EW.tickBuildings = function (game, dt) {
+    const clock = game.clock;
+    game.buildings.forEach((b) => {
+      if ((b.kind === 'campfire' || b.kind === 'signal') && b.lit) {
+        b.fuel -= dt * EW.fuelBurn(clock);
+        if (b.fuel <= 0) { b.fuel = 0; b.lit = false; game.toast = b.kind === 'campfire' ? 'The campfire went out — feed it wood' : 'The signal fire died'; }
+      }
+    });
+    // Wolves stepping on traps take damage and are scared off.
+    game.wolves.forEach((w) => {
+      if (w.state === 'gone') return;
+      game.buildings.forEach((b) => {
+        if (b.kind !== 'trap') return;
+        if (EW.dist(w.x, w.y, b.x, b.y) < 30) {
+          w.hp -= CFG.TRAP.damage;
+          w.hurtT = 0.4; w.state = 'flee'; w.fleeT = 2;
+          b.durability -= CFG.TRAP.wear;
+          EW.Sound.trap();
+          game.fx.push({ kind: 'float', x: w.x, y: w.y - 18, text: '-' + CFG.TRAP.damage, t: 0 });
+          if (w.hp <= 0) { w.state = 'gone'; EW.Sound.wolfDie(); }
+          if (b.durability <= 0) EW.removeBuilding(game, b);
+        }
+      });
+    });
+  };
+
+  // Shared collision test: terrain, nodes, buildings (walls/shelter/chest block).
+  EW.blockedAt = function (game, x, y, r) {
+    if (EW.terrainBlocked(game.world, x, y, r)) return true;
+    for (let i = 0; i < game.buildings.length; i++) {
+      const b = game.buildings[i];
+      if (b.kind !== 'wall' && b.kind !== 'shelter' && b.kind !== 'chest') continue;
+      const s = EW.buildingSize(b);
+      if (Math.abs(x - b.x) < s.w / 2 + r - 4 && Math.abs(y - b.y) < s.h / 2 + r - 4) return true;
+    }
+    return false;
+  };
+})(window.EW = window.EW || {});
+
+</script>
+<script>
+// EMBERWOOD: The Long Night — all drawing: terrain, night light, weather, HUD.
+// Procedural Canvas only: no images, no fonts beyond the system sans-serif.
+(function (EW) {
+  const CFG = EW.CFG;
+
+  function rr(ctx, x, y, w, h, r) {
+    ctx.beginPath();
+    ctx.moveTo(x + r, y);
+    ctx.arcTo(x + w, y, x + w, y + h, r);
+    ctx.arcTo(x + w, y + h, x, y + h, r);
+    ctx.arcTo(x, y + h, x, y, r);
+    ctx.arcTo(x, y, x + w, y, r);
+    ctx.closePath();
+  }
+
+  function bar(ctx, x, y, w, h, frac, fill, bg) {
+    ctx.fillStyle = bg || 'rgba(0,0,0,0.55)';
+    rr(ctx, x, y, w, h, h / 2); ctx.fill();
+    if (frac > 0) {
+      ctx.fillStyle = fill;
+      rr(ctx, x + 1.5, y + 1.5, Math.max(h - 3, (w - 3) * frac), h - 3, (h - 3) / 2); ctx.fill();
+    }
+  }
+
+  // ---- terrain ----
+  function drawTerrain(ctx, game, t) {
+    const world = game.world;
+    // Grass base with a soft vertical gradient.
+    const g = ctx.createLinearGradient(0, 0, 0, CFG.H);
+    g.addColorStop(0, '#4a7a3d'); g.addColorStop(0.55, '#3f6d35'); g.addColorStop(1, '#35592e');
+    ctx.fillStyle = g; ctx.fillRect(0, 0, CFG.W, CFG.H);
+    // Dirt patches.
+    world.dirt.forEach((d) => {
+      ctx.fillStyle = 'rgba(96,74,48,0.5)';
+      ctx.beginPath(); ctx.ellipse(d.x, d.y, d.rx, d.ry, 0, 0, 6.29); ctx.fill();
+    });
+    // Moss.
+    world.moss.forEach((m) => {
+      ctx.fillStyle = 'rgba(38,94,44,0.55)';
+      ctx.beginPath(); ctx.ellipse(m.x, m.y, m.rx, m.ry, 0, 0, 6.29); ctx.fill();
+    });
+    // Fallen leaves.
+    world.leaves.forEach((l) => {
+      ctx.fillStyle = l.hue < 0.33 ? 'rgba(176,116,44,0.7)' : l.hue < 0.66 ? 'rgba(150,90,40,0.65)' : 'rgba(120,90,50,0.6)';
+      ctx.beginPath(); ctx.ellipse(l.x, l.y, l.r, l.r * 0.55, l.rot, 0, 6.29); ctx.fill();
+    });
+    // Grass tufts.
+    ctx.strokeStyle = 'rgba(120,170,80,0.8)'; ctx.lineWidth = 1.4;
+    world.grassTufts.forEach((tu) => {
+      ctx.beginPath();
+      ctx.moveTo(tu.x, tu.y);
+      ctx.lineTo(tu.x + tu.lean, tu.y - tu.h);
+      ctx.stroke();
+    });
+    // Pond with animated ripples.
+    const p = world.pond;
+    ctx.fillStyle = '#2c5a78';
+    ctx.beginPath(); ctx.ellipse(p.x, p.y, p.rx, p.ry, 0, 0, 6.29); ctx.fill();
+    ctx.fillStyle = '#3a7396';
+    ctx.beginPath(); ctx.ellipse(p.x, p.y - 4, p.rx - 12, p.ry - 10, 0, 0, 6.29); ctx.fill();
+    ctx.strokeStyle = 'rgba(190,225,245,0.5)'; ctx.lineWidth = 1.6;
+    for (let i = 0; i < 3; i++) {
+      const ph = (t * 0.35 + i * 0.33) % 1;
+      ctx.beginPath();
+      ctx.ellipse(p.x, p.y, p.rx * (0.25 + ph * 0.65), p.ry * (0.25 + ph * 0.65), 0, 0, 6.29);
+      ctx.globalAlpha = 0.5 * (1 - ph);
+      ctx.stroke();
+      ctx.globalAlpha = 1;
+    }
+    // Wet sheen after rain.
+    if (game.clock.weather === 'rain') {
+      ctx.fillStyle = 'rgba(40,70,110,0.12)';
+      ctx.fillRect(0, 0, CFG.W, CFG.H);
+    }
+    // Snow dusting on the ground.
+    if (game.clock.weather === 'snow') {
+      ctx.fillStyle = 'rgba(235,240,248,0.22)';
+      ctx.fillRect(0, 0, CFG.W, CFG.H);
+    }
+  }
+
+  function drawTree(ctx, tr, t) {
+    const sway = Math.sin(t * 0.7 + tr.sway) * 2;
+    // Ground shadow.
+    ctx.fillStyle = 'rgba(0,0,0,0.25)';
+    ctx.beginPath(); ctx.ellipse(tr.x, tr.y + tr.r * 0.7, tr.r * 1.15, tr.r * 0.4, 0, 0, 6.29); ctx.fill();
+    // Trunk.
+    ctx.fillStyle = '#5d4126';
+    ctx.fillRect(tr.x - 4, tr.y - 6, 8, tr.r * 0.9);
+    ctx.fillStyle = 'rgba(0,0,0,0.25)';
+    ctx.fillRect(tr.x + 1, tr.y - 6, 3, tr.r * 0.9);
+    // Layered canopy.
+    const layers = [
+      { dy: -tr.r * 1.15, r: tr.r * 1.05, c: '#2c5a2a' },
+      { dy: -tr.r * 1.75, r: tr.r * 0.85, c: '#3a7034' },
+      { dy: -tr.r * 2.25, r: tr.r * 0.6, c: '#4d8a42' },
+    ];
+    layers.forEach((L, i) => {
+      ctx.fillStyle = L.c;
+      ctx.beginPath();
+      ctx.arc(tr.x + sway * (i + 1) * 0.4, tr.y + L.dy, L.r, 0, 6.29);
+      ctx.fill();
+      ctx.fillStyle = 'rgba(255,255,220,0.10)';
+      ctx.beginPath();
+      ctx.arc(tr.x + sway * (i + 1) * 0.4 - L.r * 0.3, tr.y + L.dy - L.r * 0.35, L.r * 0.55, 0, 6.29);
+      ctx.fill();
+    });
+    // Stump when depleted.
+    if (tr.amount <= 0) {
+      ctx.fillStyle = '#6d4c2c';
+      ctx.beginPath(); ctx.ellipse(tr.x, tr.y + 2, 9, 6, 0, 0, 6.29); ctx.fill();
+    }
+  }
+
+  function drawRock(ctx, r) {
+    ctx.fillStyle = 'rgba(0,0,0,0.25)';
+    ctx.beginPath(); ctx.ellipse(r.x, r.y + r.r * 0.55, r.r * 1.05, r.r * 0.35, 0, 0, 6.29); ctx.fill();
+    ctx.fillStyle = r.tint < 0.5 ? '#7d838e' : '#8d929e';
+    ctx.beginPath();
+    ctx.moveTo(r.x - r.r, r.y + r.r * 0.5);
+    ctx.lineTo(r.x - r.r * 0.6, r.y - r.r * 0.7);
+    ctx.lineTo(r.x + r.r * 0.5, r.y - r.r * 0.9);
+    ctx.lineTo(r.x + r.r, r.y + r.r * 0.4);
+    ctx.closePath(); ctx.fill();
+    ctx.fillStyle = 'rgba(255,255,255,0.18)';
+    ctx.beginPath();
+    ctx.moveTo(r.x - r.r * 0.6, r.y - r.r * 0.7);
+    ctx.lineTo(r.x + r.r * 0.5, r.y - r.r * 0.9);
+    ctx.lineTo(r.x + r.r * 0.2, r.y - r.r * 0.2);
+    ctx.closePath(); ctx.fill();
+  }
+
+  function drawBush(ctx, b, t) {
+    ctx.fillStyle = 'rgba(0,0,0,0.22)';
+    ctx.beginPath(); ctx.ellipse(b.x, b.y + b.r * 0.6, b.r * 1.05, b.r * 0.38, 0, 0, 6.29); ctx.fill();
+    ctx.fillStyle = '#2f6b2e';
+    ctx.beginPath(); ctx.arc(b.x, b.y, b.r, 0, 6.29); ctx.fill();
+    ctx.fillStyle = '#3f8340';
+    ctx.beginPath(); ctx.arc(b.x - b.r * 0.35, b.y - b.r * 0.3, b.r * 0.6, 0, 6.29); ctx.fill();
+    ctx.beginPath(); ctx.arc(b.x + b.r * 0.4, b.y - b.r * 0.2, b.r * 0.5, 0, 6.29); ctx.fill();
+    if (b.amount > 0) {
+      ctx.fillStyle = '#c94f6d';
+      for (let i = 0; i < b.amount; i++) {
+        const a = (i / Math.max(1, b.amount)) * 6.28 + b.tint;
+        const bx = b.x + Math.cos(a) * b.r * 0.55, by = b.y + Math.sin(a) * b.r * 0.5 - 2;
+        ctx.beginPath(); ctx.arc(bx, by, 3.2, 0, 6.29); ctx.fill();
+        ctx.fillStyle = 'rgba(255,255,255,0.5)';
+        ctx.beginPath(); ctx.arc(bx - 1, by - 1, 1.1, 0, 6.29); ctx.fill();
+        ctx.fillStyle = '#c94f6d';
+      }
+    }
+  }
+
+  // ---- buildings ----
+  function drawFire(ctx, b, t, big) {
+    const flick = 0.85 + Math.sin(t * 9 + b.x) * 0.08 + Math.sin(t * 23 + b.y) * 0.07;
+    const R = (big ? 110 : 70) * flick;
+    // Glow.
+    const g = ctx.createRadialGradient(b.x, b.y, 4, b.x, b.y, R);
+    g.addColorStop(0, 'rgba(255,190,90,0.55)');
+    g.addColorStop(0.5, 'rgba(255,130,40,0.22)');
+    g.addColorStop(1, 'rgba(255,120,30,0)');
+    ctx.fillStyle = g;
+    ctx.beginPath(); ctx.arc(b.x, b.y, R, 0, 6.29); ctx.fill();
+    // Stone ring.
+    ctx.fillStyle = '#8d929e';
+    for (let i = 0; i < 7; i++) {
+      const a = (i / 7) * 6.28;
+      ctx.beginPath();
+      ctx.arc(b.x + Math.cos(a) * 20, b.y + Math.sin(a) * 13, 4.5, 0, 6.29);
+      ctx.fill();
+    }
+    // Logs.
+    ctx.strokeStyle = '#5d4126'; ctx.lineWidth = 5; ctx.lineCap = 'round';
+    ctx.beginPath(); ctx.moveTo(b.x - 13, b.y + 8); ctx.lineTo(b.x + 13, b.y - 6); ctx.stroke();
+    ctx.beginPath(); ctx.moveTo(b.x + 13, b.y + 8); ctx.lineTo(b.x - 13, b.y - 6); ctx.stroke();
+    // Flame: layered teardrops.
+    const fh = (big ? 46 : 30) * flick;
+    const flame = (h, w, c) => {
+      ctx.fillStyle = c;
+      ctx.beginPath();
+      ctx.moveTo(b.x, b.y + 6 - h);
+      ctx.quadraticCurveTo(b.x + w, b.y - h * 0.2, b.x, b.y + 8);
+      ctx.quadraticCurveTo(b.x - w, b.y - h * 0.2, b.x, b.y + 6 - h);
+      ctx.fill();
+    };
+    flame(fh, big ? 15 : 10, '#e85d1f');
+    flame(fh * 0.68, big ? 10 : 7, '#f5a623');
+    flame(fh * 0.4, big ? 6 : 4, '#ffe08a');
+    // Smoke.
+    ctx.fillStyle = 'rgba(200,200,200,0.20)';
+    for (let i = 0; i < 3; i++) {
+      const ph = (t * 0.25 + i / 3) % 1;
+      const sx = b.x + Math.sin(t + i * 2) * 6 + ph * 14;
+      const sy = b.y - 20 - ph * 46;
+      ctx.globalAlpha = 0.22 * (1 - ph);
+      ctx.beginPath(); ctx.arc(sx, sy, 5 + ph * 9, 0, 6.29); ctx.fill();
+    }
+    ctx.globalAlpha = 1;
+    // Embers.
+    ctx.fillStyle = '#ffb347';
+    for (let i = 0; i < 5; i++) {
+      const ph = (t * 0.6 + i * 0.2) % 1;
+      const ex = b.x + Math.sin(i * 7 + t * 2) * 10 + ph * 8;
+      const ey = b.y - 8 - ph * 60;
+      ctx.globalAlpha = 1 - ph;
+      ctx.fillRect(ex, ey, 2, 2);
+    }
+    ctx.globalAlpha = 1;
+  }
+
+  function drawBuilding(ctx, game, b, t) {
+    const s = EW.buildingSize(b);
+    if (b.kind === 'campfire' || b.kind === 'signal') {
+      if (b.lit) drawFire(ctx, b, t, b.kind === 'signal');
+      else {
+        ctx.fillStyle = '#3a3a3a';
+        ctx.beginPath(); ctx.arc(b.x, b.y, 14, 0, 6.29); ctx.fill();
+        ctx.strokeStyle = '#5d4126'; ctx.lineWidth = 5;
+        ctx.beginPath(); ctx.moveTo(b.x - 12, b.y + 7); ctx.lineTo(b.x + 12, b.y - 5); ctx.stroke();
+      }
+      if (b.kind === 'signal' && b.lit) {
+        ctx.fillStyle = 'rgba(255,220,140,0.9)';
+        ctx.font = 'bold 13px sans-serif'; ctx.textAlign = 'center';
+        ctx.fillText('SIGNAL', b.x, b.y - 52);
+      }
+      return;
+    }
+    if (b.kind === 'wall') {
+      ctx.fillStyle = 'rgba(0,0,0,0.25)';
+      ctx.fillRect(b.x - s.w / 2 + 3, b.y - s.h / 2 + 4, s.w, s.h);
+      ctx.fillStyle = '#8a6a3e';
+      rr(ctx, b.x - s.w / 2, b.y - s.h / 2, s.w, s.h, 4); ctx.fill();
+      ctx.strokeStyle = 'rgba(60,40,16,0.8)'; ctx.lineWidth = 1.5;
+      if (b.vertical) {
+        for (let i = -1; i <= 1; i++) {
+          ctx.beginPath(); ctx.moveTo(b.x - 6 + i * 6, b.y - s.h / 2 + 3); ctx.lineTo(b.x - 6 + i * 6, b.y + s.h / 2 - 3); ctx.stroke();
+        }
+      } else {
+        for (let i = -1; i <= 1; i++) {
+          ctx.beginPath(); ctx.moveTo(b.x - s.w / 2 + 3, b.y - 5 + i * 5); ctx.lineTo(b.x + s.w / 2 - 3, b.y - 5 + i * 5); ctx.stroke();
+        }
+      }
+      // Cracks when worn.
+      if (b.durability < EW.CFG.DURABILITY.wall * 0.5) {
+        ctx.strokeStyle = 'rgba(30,20,8,0.9)'; ctx.lineWidth = 2;
+        ctx.beginPath();
+        ctx.moveTo(b.x - s.w / 4, b.y - s.h / 2 + 2);
+        ctx.lineTo(b.x, b.y);
+        ctx.lineTo(b.x + s.w / 5, b.y + s.h / 2 - 2);
+        ctx.stroke();
+      }
+      return;
+    }
+    if (b.kind === 'shelter') {
+      ctx.fillStyle = 'rgba(0,0,0,0.25)';
+      ctx.beginPath(); ctx.ellipse(b.x, b.y + 26, 52, 10, 0, 0, 6.29); ctx.fill();
+      // Posts.
+      ctx.strokeStyle = '#5d4126'; ctx.lineWidth = 5; ctx.lineCap = 'round';
+      [[-40, -18], [40, -18], [-40, 22], [40, 22]].forEach((pt) => {
+        ctx.beginPath(); ctx.moveTo(b.x + pt[0], b.y + 26); ctx.lineTo(b.x + pt[0], b.y + pt[1]); ctx.stroke();
+      });
+      // Slanted thatch roof.
+      ctx.fillStyle = '#a87c3f';
+      ctx.beginPath();
+      ctx.moveTo(b.x - 50, b.y - 14); ctx.lineTo(b.x + 50, b.y - 24); ctx.lineTo(b.x + 50, b.y - 10); ctx.lineTo(b.x - 50, b.y + 0);
+      ctx.closePath(); ctx.fill();
+      ctx.strokeStyle = 'rgba(70,50,20,0.7)'; ctx.lineWidth = 1.5;
+      for (let i = -4; i <= 4; i++) {
+        ctx.beginPath(); ctx.moveTo(b.x + i * 11, b.y - 17 - i * 1.1); ctx.lineTo(b.x + i * 11, b.y - 5 - i * 1.1); ctx.stroke();
+      }
+      // Bedroll.
+      ctx.fillStyle = '#7a4a3a';
+      rr(ctx, b.x - 24, b.y + 12, 48, 12, 6); ctx.fill();
+      return;
+    }
+    if (b.kind === 'trap') {
+      ctx.fillStyle = '#6d4c2c';
+      ctx.beginPath(); ctx.ellipse(b.x, b.y, 20, 12, 0, 0, 6.29); ctx.fill();
+      ctx.fillStyle = '#c8ccd4';
+      for (let i = -2; i <= 2; i++) {
+        ctx.beginPath();
+        ctx.moveTo(b.x + i * 7 - 3, b.y + 8);
+        ctx.lineTo(b.x + i * 7, b.y - 12 - Math.abs(i) * -2);
+        ctx.lineTo(b.x + i * 7 + 3, b.y + 8);
+        ctx.closePath(); ctx.fill();
+      }
+      return;
+    }
+    // chest
+    ctx.fillStyle = 'rgba(0,0,0,0.25)';
+    ctx.fillRect(b.x - 20, b.y - 12, 42, 28);
+    ctx.fillStyle = '#7a5a30';
+    rr(ctx, b.x - 22, b.y - 16, 44, 30, 4); ctx.fill();
+    ctx.fillStyle = '#9a7a44';
+    rr(ctx, b.x - 22, b.y - 16, 44, 12, 4); ctx.fill();
+    ctx.fillStyle = '#d8b25a';
+    ctx.fillRect(b.x - 3, b.y - 8, 6, 8);
+  }
+
+  function drawGhost(ctx, game) {
+    if (game.state !== 'playing') return;
+    const spot = EW.ghostSpot(game);
+    const check = EW.spotValid(game, spot);
+    const s = EW.buildingSize(spot);
+    ctx.globalAlpha = 0.45;
+    ctx.fillStyle = check.ok ? '#7fd67f' : '#e05a5a';
+    if (spot.kind === 'wall') rr(ctx, spot.x - s.w / 2, spot.y - s.h / 2, s.w, s.h, 4);
+    else { ctx.beginPath(); ctx.arc(spot.x, spot.y, Math.max(s.w, s.h) / 2, 0, 6.29); }
+    ctx.fill();
+    ctx.globalAlpha = 1;
+    ctx.strokeStyle = check.ok ? '#a8e6a8' : '#f0a0a0';
+    ctx.setLineDash([5, 4]); ctx.lineWidth = 1.5;
+    if (spot.kind === 'wall') rr(ctx, spot.x - s.w / 2, spot.y - s.h / 2, s.w, s.h, 4);
+    else { ctx.beginPath(); ctx.arc(spot.x, spot.y, Math.max(s.w, s.h) / 2, 0, 6.29); }
+    ctx.stroke();
+    ctx.setLineDash([]);
+  }
+
+  // ---- creatures ----
+  function drawPlayer(ctx, game, t) {
+    const p = game.player;
+    const bob = p.moving ? Math.sin(p.walkT) * 2 : 0;
+    const shiverX = p.shiver ? Math.sin(t * 22) * 1.2 : 0;
+    const x = p.x + shiverX, y = p.y + bob * 0.3;
+    // Shadow.
+    ctx.fillStyle = 'rgba(0,0,0,0.3)';
+    ctx.beginPath(); ctx.ellipse(p.x, p.y + 14, 13, 5, 0, 0, 6.29); ctx.fill();
+    // Cloak body.
+    ctx.fillStyle = '#4a5d3a';
+    ctx.beginPath();
+    ctx.moveTo(x - 11, y + 13);
+    ctx.quadraticCurveTo(x - 13, y - 6, x, y - 12);
+    ctx.quadraticCurveTo(x + 13, y - 6, x + 11, y + 13);
+    ctx.closePath(); ctx.fill();
+    // Hood + face.
+    ctx.fillStyle = '#3a4a2e';
+    ctx.beginPath(); ctx.arc(x, y - 12, 8.5, 0, 6.29); ctx.fill();
+    ctx.fillStyle = '#e8c39a';
+    ctx.beginPath(); ctx.arc(x + p.face * 2.5, y - 11, 5, 0, 6.29); ctx.fill();
+    // Eyes.
+    ctx.fillStyle = '#222';
+    ctx.beginPath(); ctx.arc(x + p.face * 4, y - 12, 1.1, 0, 6.29); ctx.fill();
+    // Swing swoosh.
+    if (p.swingT > 0) {
+      const a = (1 - p.swingT / 0.28) * 2.2 - 0.6;
+      ctx.strokeStyle = 'rgba(255,240,200,0.85)'; ctx.lineWidth = 3;
+      ctx.beginPath();
+      ctx.arc(x, y - 4, 26, a, a + 1.1);
+      ctx.stroke();
+      ctx.strokeStyle = '#7a5a30'; ctx.lineWidth = 4;
+      ctx.beginPath();
+      ctx.moveTo(x + p.face * 8, y + 2);
+      ctx.lineTo(x + p.face * 8 + Math.cos(a + 0.5) * 22, y - 4 + Math.sin(a + 0.5) * 22);
+      ctx.stroke();
+    }
+  }
+
+  function drawWolf(ctx, game, w, t) {
+    if (w.state === 'gone') return;
+    const crouch = w.state === 'windup' ? 5 : 0;
+    const stretch = w.state === 'lunge' ? 1.25 : 1;
+    const bob = w.state === 'stalk' ? Math.sin(t * 6 + w.seed) * 1.5 : 0;
+    ctx.fillStyle = 'rgba(0,0,0,0.3)';
+    ctx.beginPath(); ctx.ellipse(w.x, w.y + 10, 16, 5, 0, 0, 6.29); ctx.fill();
+    ctx.save();
+    ctx.translate(w.x, w.y + crouch + bob * 0.3);
+    ctx.scale(w.face * stretch, 1);
+    if (w.hurtT > 0) ctx.globalAlpha = 0.6;
+    // Tail.
+    ctx.strokeStyle = '#5a5a62'; ctx.lineWidth = 5; ctx.lineCap = 'round';
+    ctx.beginPath(); ctx.moveTo(-16, -2); ctx.quadraticCurveTo(-26, -8, -24, -14); ctx.stroke();
+    // Body.
+    ctx.fillStyle = '#6e6e78';
+    ctx.beginPath(); ctx.ellipse(0, 0, 18, 9, 0, 0, 6.29); ctx.fill();
+    ctx.fillStyle = '#82828e';
+    ctx.beginPath(); ctx.ellipse(-2, -4, 13, 6, 0, 0, 6.29); ctx.fill();
+    // Head.
+    ctx.fillStyle = '#6e6e78';
+    ctx.beginPath(); ctx.arc(15, -6, 8, 0, 6.29); ctx.fill();
+    // Ears.
+    ctx.beginPath(); ctx.moveTo(10, -12); ctx.lineTo(12, -19); ctx.lineTo(16, -12); ctx.closePath(); ctx.fill();
+    ctx.beginPath(); ctx.moveTo(16, -13); ctx.lineTo(19, -19); ctx.lineTo(22, -11); ctx.closePath(); ctx.fill();
+    // Snout.
+    ctx.fillStyle = '#5a5a62';
+    ctx.beginPath(); ctx.ellipse(22, -4, 5, 3.5, 0, 0, 6.29); ctx.fill();
+    // Eye: red and flaring during the telegraph.
+    const telegraph = w.state === 'windup';
+    ctx.fillStyle = telegraph ? '#ff2a1a' : '#e8b13a';
+    ctx.beginPath(); ctx.arc(16, -8, telegraph ? 2.6 : 1.8, 0, 6.29); ctx.fill();
+    // Legs.
+    ctx.strokeStyle = '#5a5a62'; ctx.lineWidth = 3.5;
+    const lp = Math.sin(t * 9 + w.seed) * 3;
+    [[-10, 6], [-4, 7], [6, 7], [11, 6]].forEach((leg, i) => {
+      ctx.beginPath();
+      ctx.moveTo(leg[0], 4);
+      ctx.lineTo(leg[0] + (i % 2 ? lp : -lp), 12);
+      ctx.stroke();
+    });
+    ctx.restore();
+    // Telegraph ring: pulsing red ellipse under a winding-up wolf.
+    if (telegraph) {
+      const pulse = 0.55 + Math.sin(t * 14) * 0.35;
+      ctx.strokeStyle = 'rgba(255,42,26,' + pulse.toFixed(2) + ')';
+      ctx.lineWidth = 3.5;
+      ctx.beginPath(); ctx.ellipse(w.x, w.y + 12, 26, 11, 0, 0, 6.29); ctx.stroke();
+    }
+  }
+
+  // ---- weather & night ----
+  function drawNight(ctx, game, t) {
+    const dark = EW.darkness(game.clock);
+    if (dark <= 0.02) return;
+    // Stars.
+    if (dark > 0.35) {
+      for (let i = 0; i < 70; i++) {
+        const sx = (i * 173 + 41) % CFG.W, sy = (i * 97 + 13) % 300;
+        ctx.globalAlpha = (0.3 + 0.5 * Math.abs(Math.sin(t * 0.8 + i))) * dark;
+        ctx.fillStyle = '#fff';
+        ctx.fillRect(sx, sy, 1.6, 1.6);
+      }
+      ctx.globalAlpha = 1;
+    }
+    // Moon with halo.
+    const mx = 1090, my = 84;
+    const halo = ctx.createRadialGradient(mx, my, 8, mx, my, 70);
+    halo.addColorStop(0, 'rgba(240,240,220,0.35)');
+    halo.addColorStop(1, 'rgba(240,240,220,0)');
+    ctx.fillStyle = halo;
+    ctx.beginPath(); ctx.arc(mx, my, 70, 0, 6.29); ctx.fill();
+    ctx.fillStyle = '#efeed8';
+    ctx.beginPath(); ctx.arc(mx, my, 26, 0, 6.29); ctx.fill();
+    ctx.fillStyle = 'rgba(180,180,150,0.5)';
+    ctx.beginPath(); ctx.arc(mx - 8, my - 5, 5, 0, 6.29); ctx.fill();
+    ctx.beginPath(); ctx.arc(mx + 7, my + 8, 4, 0, 6.29); ctx.fill();
+    // Darkness overlay.
+    ctx.fillStyle = 'rgba(8,12,36,' + (dark * 0.52).toFixed(3) + ')';
+    ctx.fillRect(0, 0, CFG.W, CFG.H);
+    // Firelight pools (additive, so the camp reads warm in the dark).
+    ctx.globalCompositeOperation = 'lighter';
+    game.buildings.forEach((b) => {
+      if ((b.kind !== 'campfire' && b.kind !== 'signal') || !b.lit) return;
+      const R = (b.kind === 'signal' ? CFG.SIGNAL.lightRadius : CFG.FIRE.lightRadius) * (0.95 + Math.sin(t * 7 + b.x) * 0.05);
+      const g = ctx.createRadialGradient(b.x, b.y, 6, b.x, b.y, R);
+      g.addColorStop(0, 'rgba(255,170,70,0.34)');
+      g.addColorStop(0.6, 'rgba(255,130,40,0.14)');
+      g.addColorStop(1, 'rgba(255,120,30,0)');
+      ctx.fillStyle = g;
+      ctx.beginPath(); ctx.arc(b.x, b.y, R, 0, 6.29); ctx.fill();
+    });
+    ctx.globalCompositeOperation = 'source-over';
+  }
+
+  function drawWeather(ctx, game, t) {
+    const weather = game.clock.weather;
+    if (weather === 'rain') {
+      ctx.strokeStyle = 'rgba(170,200,230,0.5)'; ctx.lineWidth = 1.3;
+      for (let i = 0; i < 90; i++) {
+        const x = (i * 97 + t * 620) % (CFG.W + 40) - 20;
+        const y = (i * 57 + t * 940) % (CFG.H + 30) - 15;
+        ctx.beginPath(); ctx.moveTo(x, y); ctx.lineTo(x - 7, y + 16); ctx.stroke();
+      }
+      ctx.strokeStyle = 'rgba(190,215,240,0.35)';
+      for (let i = 0; i < 24; i++) {
+        const x = (i * 211 + 30) % CFG.W, y = (i * 149 + Math.floor(t * 3 + i) * 40) % CFG.H;
+        ctx.beginPath(); ctx.ellipse(x, y, 5, 2, 0, 0, 6.29); ctx.stroke();
+      }
+    } else if (weather === 'snow') {
+      ctx.fillStyle = '#fff';
+      for (let i = 0; i < 130; i++) {
+        const x = (i * 89 + Math.sin(t * 0.7 + i) * 22 + CFG.W) % CFG.W;
+        const y = (i * 131 + t * (26 + (i % 5) * 8)) % (CFG.H + 10) - 5;
+        ctx.globalAlpha = 0.5 + (i % 5) * 0.1;
+        ctx.beginPath(); ctx.arc(x, y, 1.4 + (i % 3) * 0.7, 0, 6.29); ctx.fill();
+      }
+      ctx.globalAlpha = 1;
+    }
+  }
+
+  // ---- HUD ----
+  function iconHeart(ctx, x, y, s) {
+    ctx.fillStyle = '#e05252';
+    ctx.beginPath();
+    ctx.moveTo(x, y + s * 0.35);
+    ctx.bezierCurveTo(x - s, y - s * 0.5, x - s * 0.45, y - s, x, y - s * 0.35);
+    ctx.bezierCurveTo(x + s * 0.45, y - s, x + s, y - s * 0.5, x, y + s * 0.35);
+    ctx.fill();
+  }
+  function iconBerry(ctx, x, y, s) {
+    ctx.fillStyle = '#c94f6d';
+    ctx.beginPath(); ctx.arc(x - s * 0.3, y, s * 0.55, 0, 6.29); ctx.fill();
+    ctx.beginPath(); ctx.arc(x + s * 0.35, y + s * 0.1, s * 0.5, 0, 6.29); ctx.fill();
+    ctx.strokeStyle = '#3f8340'; ctx.lineWidth = 1.6;
+    ctx.beginPath(); ctx.moveTo(x, y - s * 0.4); ctx.lineTo(x + s * 0.5, y - s * 0.9); ctx.stroke();
+  }
+  function iconFlame(ctx, x, y, s) {
+    ctx.fillStyle = '#f5a623';
+    ctx.beginPath();
+    ctx.moveTo(x, y - s);
+    ctx.quadraticCurveTo(x + s * 0.8, y, x, y + s * 0.7);
+    ctx.quadraticCurveTo(x - s * 0.8, y, x, y - s);
+    ctx.fill();
+    ctx.fillStyle = '#ffe08a';
+    ctx.beginPath();
+    ctx.moveTo(x, y - s * 0.4);
+    ctx.quadraticCurveTo(x + s * 0.4, y + s * 0.2, x, y + s * 0.5);
+    ctx.quadraticCurveTo(x - s * 0.4, y + s * 0.2, x, y - s * 0.4);
+    ctx.fill();
+  }
+
+  function drawHUD(ctx, game) {
+    const p = game.player, clock = game.clock;
+    ctx.textAlign = 'left'; ctx.textBaseline = 'middle';
+    // Top-left stat bars with drawn icons.
+    const stats = [
+      { label: 'HEALTH', val: p.hp, col: '#e05252', icon: iconHeart },
+      { label: 'HUNGER', val: p.hunger, col: '#f0a832', icon: iconBerry },
+      { label: 'WARMTH', val: p.warmth, col: '#ff7a2a', icon: iconFlame },
+    ];
+    let sx = 14;
+    ctx.font = 'bold 13px sans-serif';
+    stats.forEach((st) => {
+      ctx.fillStyle = 'rgba(255,255,255,0.92)';
+      ctx.fillText(st.label, sx + 18, 20);
+      st.icon(ctx, sx + 8, 20, 7);
+      bar(ctx, sx + 78, 12, 92, 15, st.val / 100, st.col);
+      ctx.fillStyle = '#fff';
+      ctx.font = 'bold 11px sans-serif';
+      ctx.fillText(String(Math.round(st.val)), sx + 174, 20);
+      ctx.font = 'bold 13px sans-serif';
+      sx += 210;
+    });
+    // Top-right: night, dial, phase, weather, fire — right-aligned pill, all inside the frame.
+    const fire = game.buildings.find((b) => b.kind === 'campfire' && b.lit);
+    const fireTxt = fire ? 'FIRE LIT · ' + Math.ceil(fire.fuel) + 's' : 'FIRE OUT';
+    const nightTxt = 'NIGHT ' + clock.night + '/3';
+    const phaseTxt = clock.phase.toUpperCase();
+    const weatherTxt = clock.weather.toUpperCase();
+    ctx.font = 'bold 13px sans-serif';
+    const tgap = 14, pad = 12, dialR = 9;
+    const wNight = ctx.measureText(nightTxt).width;
+    const wPhase = ctx.measureText(phaseTxt).width;
+    const wWea = ctx.measureText(weatherTxt).width;
+    const wFire = ctx.measureText(fireTxt).width;
+    const totalW = pad * 2 + wNight + tgap + dialR * 2 + tgap + wPhase + tgap + wWea + tgap + wFire;
+    const x0 = CFG.W - 14 - totalW, y0 = 8, hh = 30, cy = y0 + hh / 2;
+    ctx.fillStyle = 'rgba(0,0,0,0.4)';
+    rr(ctx, x0, y0, totalW, hh, 8); ctx.fill();
+    ctx.textAlign = 'left';
+    let tx = x0 + pad;
+    ctx.fillStyle = '#fff';
+    ctx.fillText(nightTxt, tx, cy); tx += wNight + tgap;
+    // Day/night dial.
+    ctx.strokeStyle = 'rgba(255,255,255,0.8)'; ctx.lineWidth = 2;
+    ctx.beginPath(); ctx.arc(tx + dialR, cy, dialR, 0, 6.29); ctx.stroke();
+    const total = CFG.CYCLE.day + CFG.CYCLE.dusk + CFG.CYCLE.night + CFG.CYCLE.dawn;
+    const ang = (clock.t % total) / total * 6.283 - Math.PI / 2;
+    ctx.fillStyle = EW.isNight(clock) ? '#cfd6ff' : '#ffd76a';
+    ctx.beginPath();
+    ctx.arc(tx + dialR + Math.cos(ang) * dialR, cy + Math.sin(ang) * dialR, 3.4, 0, 6.29);
+    ctx.fill();
+    tx += dialR * 2 + tgap;
+    ctx.fillStyle = '#fff';
+    ctx.fillText(phaseTxt, tx, cy); tx += wPhase + tgap;
+    ctx.fillText(weatherTxt, tx, cy); tx += wWea + tgap;
+    ctx.fillStyle = fire ? '#ffcf7a' : '#ff8a7a';
+    ctx.fillText(fireTxt, tx, cy);
+    // Objective line, centre top.
+    ctx.textAlign = 'center';
+    ctx.fillStyle = 'rgba(0,0,0,0.45)';
+    const obj = EW.objective(game);
+    const ow = ctx.measureText(obj).width + 28;
+    rr(ctx, CFG.W / 2 - ow / 2, 44, ow, 26, 13); ctx.fill();
+    ctx.fillStyle = '#fff';
+    ctx.font = 'bold 14px sans-serif';
+    ctx.fillText(obj, CFG.W / 2, 57);
+    // Bottom-left inventory.
+    ctx.textAlign = 'left';
+    ctx.font = 'bold 14px sans-serif';
+    const caps = EW.caps(game);
+    ctx.fillStyle = '#fff';
+    ctx.fillText('WOOD ' + p.inv.wood + '/' + caps.wood, 14, CFG.H - 22);
+    ctx.fillText('STONE ' + p.inv.stone + '/' + caps.stone, 118, CFG.H - 22);
+    ctx.fillText('BERRIES ' + p.inv.berry + '/' + caps.berry, 232, CFG.H - 22);
+    // Bottom-right hotbar.
+    const btnW = 86, btnH = 26, gap = 6;
+    let bx = CFG.W - 14 - (btnW + gap) * 6 + gap;
+    const by = CFG.H - 44;
+    EW.BUILD_ORDER.forEach((kind, i) => {
+      const c = CFG.COSTS[kind];
+      const locked = kind === 'signal' && clock.night < 3;
+      const sel = EW.Input.buildIndex === i;
+      ctx.fillStyle = sel ? 'rgba(255,210,110,0.95)' : 'rgba(0,0,0,0.55)';
+      rr(ctx, bx, by, btnW, btnH, 6); ctx.fill();
+      ctx.fillStyle = sel ? '#222' : (locked ? '#888' : '#fff');
+      ctx.font = 'bold 11px sans-serif';
+      ctx.textAlign = 'center';
+      const cost = (c.wood ? c.wood + 'w' : '') + (c.stone ? (c.wood ? '+' : '') + c.stone + 's' : '');
+      ctx.fillText((i + 1) + ' ' + EW.BUILD_LABEL[kind] + ' ' + cost, bx + btnW / 2, by + btnH / 2);
+      bx += btnW + gap;
+    });
+    // Hint + sound (sound sits above the hint, clear of the hotbar).
+    ctx.textAlign = 'right';
+    ctx.fillStyle = 'rgba(255,255,255,0.85)';
+    ctx.font = '12px sans-serif';
+    ctx.fillText('1–6 build · B cycle · R rotate wall · X demolish · E gather · Q eat · Space swing', CFG.W - 14, CFG.H - 52);
+    ctx.fillStyle = 'rgba(0,0,0,0.55)';
+    rr(ctx, CFG.W - 108, CFG.H - 82, 94, 22, 6); ctx.fill();
+    ctx.fillStyle = '#fff';
+    ctx.font = 'bold 11px sans-serif';
+    ctx.textAlign = 'center';
+    ctx.fillText('sound · ' + (EW.Sound.muted ? 'off' : 'on'), CFG.W - 61, CFG.H - 71);
+    // Contextual prompt near the player.
+    const act = game.state === 'playing' ? EW.contextAction(game) : null;
+    if (act) {
+      const label = act.type === 'gather'
+        ? 'E — gather ' + (act.node.kind === 'tree' ? 'wood' : act.node.kind === 'rock' ? 'stone' : 'berries')
+        : act.type === 'feed' ? 'E — feed fire' : 'E — repair (1 wood)';
+      ctx.font = 'bold 13px sans-serif';
+      const w = ctx.measureText(label).width + 20;
+      ctx.fillStyle = 'rgba(0,0,0,0.6)';
+      rr(ctx, p.x - w / 2, p.y - 52, w, 24, 12); ctx.fill();
+      ctx.fillStyle = '#ffe9a8';
+      ctx.textAlign = 'center';
+      ctx.fillText(label, p.x, p.y - 40);
+    }
+    // Toast.
+    if (game.toastT > 0) {
+      ctx.globalAlpha = Math.min(1, game.toastT);
+      ctx.font = 'bold 14px sans-serif';
+      ctx.fillStyle = 'rgba(0,0,0,0.6)';
+      const tw = ctx.measureText(game.toast).width + 24;
+      rr(ctx, CFG.W / 2 - tw / 2, CFG.H - 84, tw, 26, 13); ctx.fill();
+      ctx.fillStyle = '#fff';
+      ctx.textAlign = 'center';
+      ctx.fillText(game.toast, CFG.W / 2, CFG.H - 71);
+      ctx.globalAlpha = 1;
+    }
+    // Floating combat/gather text.
+    ctx.font = 'bold 13px sans-serif';
+    ctx.textAlign = 'center';
+    game.fx.forEach((f) => {
+      if (f.kind === 'float') {
+        ctx.globalAlpha = Math.max(0, 1 - f.t / 1.1);
+        ctx.fillStyle = f.text.charAt(0) === '-' ? '#ff9a8a' : '#b8e6a0';
+        ctx.fillText(f.text, f.x, f.y - f.t * 26);
+      }
+    });
+    ctx.globalAlpha = 1;
+  }
+
+  EW.objective = function (game) {
+    const clock = game.clock;
+    if (game.state === 'won') return 'The signal fire burns — rescue is coming. You survived the Long Night.';
+    if (clock.phase === 'day' && clock.cycle === 0) return 'Day 1 — gather wood, stone and berries. Build a campfire before dark.';
+    if (clock.phase === 'day' && clock.cycle === 1) return 'Day 2 — stock up. Tonight it rains and the fire burns faster.';
+    if (clock.phase === 'day' && clock.cycle === 2) return 'Day 3 — overcast. Tonight is the snowstorm: build the signal fire.';
+    if (clock.phase === 'night' && clock.night === 1) return 'Night 1 — one wolf hunts. Stay near the fire.';
+    if (clock.phase === 'night' && clock.night === 2) return 'Night 2 — rain. The fire burns faster; two wolves hunt.';
+    if (clock.phase === 'night' && clock.night === 3) return 'The last night — snowstorm. Three desperate wolves. Light the signal fire.';
+    if (clock.phase === 'dawn') return 'Dawn — the wolves retreat. Berries regrow. Breathe, then rebuild.';
+    return 'Dusk — get back to camp. Night is coming.';
+  };
+
+  // ---- overlays ----
+  function drawOverlay(ctx, game, title, lines, hint) {
+    ctx.fillStyle = 'rgba(8,12,28,0.62)';
+    ctx.fillRect(0, 0, CFG.W, CFG.H);
+    ctx.textAlign = 'center';
+    ctx.fillStyle = '#ffe9a8';
+    ctx.font = 'bold 44px sans-serif';
+    ctx.fillText(title, CFG.W / 2, 250);
+    ctx.fillStyle = '#fff';
+    ctx.font = '20px sans-serif';
+    lines.forEach((ln, i) => ctx.fillText(ln, CFG.W / 2, 310 + i * 32));
+    ctx.fillStyle = '#ffd76a';
+    ctx.font = 'bold 17px sans-serif';
+    ctx.fillText(hint, CFG.W / 2, 310 + lines.length * 32 + 30);
+  }
+
+  EW.render = function (ctx, game, t) {
+    drawTerrain(ctx, game, t);
+    // Sort drawables by y so nearer things overlap farther ones.
+    const draws = [];
+    game.world.trees.forEach((tr) => draws.push({ y: tr.y, f: () => drawTree(ctx, tr, t) }));
+    game.world.rocks.forEach((r) => draws.push({ y: r.y, f: () => drawRock(ctx, r) }));
+    game.world.bushes.forEach((b) => draws.push({ y: b.y, f: () => drawBush(ctx, b, t) }));
+    game.buildings.forEach((b) => draws.push({ y: b.y, f: () => drawBuilding(ctx, game, b, t) }));
+    game.wolves.forEach((w) => draws.push({ y: w.y, f: () => drawWolf(ctx, game, w, t) }));
+    draws.push({ y: game.player.y, f: () => drawPlayer(ctx, game, t) });
+    draws.sort((a, b) => a.y - b.y);
+    draws.forEach((d) => d.f());
+    drawGhost(ctx, game);
+    drawNight(ctx, game, t);
+    drawWeather(ctx, game, t);
+    // Vignette.
+    const vg = ctx.createRadialGradient(CFG.W / 2, CFG.H / 2, CFG.H * 0.42, CFG.W / 2, CFG.H / 2, CFG.H * 0.85);
+    vg.addColorStop(0, 'rgba(0,0,0,0)');
+    vg.addColorStop(1, 'rgba(0,0,0,0.32)');
+    ctx.fillStyle = vg;
+    ctx.fillRect(0, 0, CFG.W, CFG.H);
+    // FX poofs.
+    game.fx.forEach((f) => {
+      if (f.kind === 'poof') {
+        ctx.globalAlpha = Math.max(0, 0.7 - f.t);
+        ctx.strokeStyle = '#fff';
+        ctx.lineWidth = 2;
+        ctx.beginPath(); ctx.arc(f.x, f.y, 6 + f.t * 26, 0, 6.29); ctx.stroke();
+        ctx.globalAlpha = 1;
+      }
+    });
+    drawHUD(ctx, game);
+    if (game.state === 'title') {
+      drawOverlay(ctx, game, 'EMBERWOOD', ['The Long Night', 'Survive three nights in the forest.', 'Gather. Build. Keep the fire alive.'], 'Press Enter or click to begin');
+    } else if (game.state === 'won') {
+      drawOverlay(ctx, game, 'YOU SURVIVED', ['Three nights. Rain, snow, and wolves.', 'The signal fire is lit — rescue is coming.'], 'Press R to play again');
+    } else if (game.state === 'lost') {
+      drawOverlay(ctx, game, 'THE FOREST KEEPS YOU', ['The long night was too much.', 'Gather more, build sooner, stay warm.'], 'Press R to try again');
+    } else if (game.state === 'paused') {
+      drawOverlay(ctx, game, 'PAUSED', ['The forest waits.'], 'Press P to resume');
+    }
+  };
+})(window.EW = window.EW || {});
+
+</script>
+<script>
+// EMBERWOOD: The Long Night — game loop, states, test hooks, self-test.
+(function (EW) {
+  const CFG = EW.CFG;
+
+  EW.createGame = function (seed) {
+    const world = EW.createWorld(seed);
+    const game = {
+      seed: seed, world: world, clock: EW.createClock(),
+      player: null, buildings: [], wolves: [], fx: [],
+      state: 'title', time: 0, ff: 1, staged: false,
+      toast: '', toastT: 0, signalLit: false, winT: 0,
+      stats: { gathered: 0, built: 0, swings: 0 },
+    };
+    game.player = EW.createPlayer(world);
+    return game;
+  };
+
+  EW.resetGame = function (game) {
+    const fresh = EW.createGame(game.seed);
+    Object.keys(fresh).forEach((k) => { game[k] = fresh[k]; });
+    game.state = 'playing';
+  };
+
+  // One simulation step (used by the live loop and by the self-test).
+  EW.step = function (game, dt) {
+    if (game.state !== 'playing') return;
+    game.time += dt;
+    const events = EW.tickClock(game.clock, dt);
+    events.forEach((ev) => {
+      if (ev.type === 'phase' && ev.to === 'night') {
+        EW.spawnNightWolves(game, ev.night);
+        if (ev.night === 2) EW.Sound.setRain(true);
+        if (ev.night === 3) EW.Sound.setRain(false);
+        game.toast = ev.night === 1 ? 'Night 1 — a wolf hunts' : ev.night === 2 ? 'Night 2 — rain, two wolves' : 'Night 3 — snowstorm, three wolves';
+        game.toastT = 3;
+      }
+      if (ev.type === 'phase' && ev.to === 'dawn') {
+        EW.regrowAtDawn(game.world);
+        EW.Sound.dawn();
+        game.toast = 'Dawn — the wolves retreat';
+        game.toastT = 3;
+        EW.Sound.setRain(false);
+      }
+      if (ev.type === 'dawn' && game.clock.cycle === 2) {
+        // Dawn after the third night: the verdict.
+        if (game.signalLit) { game.state = 'won'; EW.Sound.win(); }
+        else { game.state = 'lost'; game.loseReason = 'no-signal'; EW.Sound.lose(); }
+      }
+    });
+    EW.movePlayer(game, dt);
+    EW.tickBuildings(game, dt);
+    game.wolves.forEach((w) => EW.updateWolf(game, w, dt));
+    game.wolves = game.wolves.filter((w) => w.state !== 'gone');
+    EW.tickStats(game, dt);
+    if (EW.nearestLitFire(game, game.player.x, game.player.y, 9999)) EW.Sound.crackle(dt);
+    // FX and toast lifetimes.
+    game.fx.forEach((f) => { f.t += dt; });
+    game.fx = game.fx.filter((f) => f.t < 1.2);
+    if (game.toastT > 0) game.toastT -= dt;
+    if (game.player.hp <= 0 && game.state === 'playing') {
+      game.state = 'lost'; game.loseReason = 'hp';
+      EW.Sound.lose(); EW.Sound.setRain(false);
+    }
+  };
+
+  // ---- input actions, once per frame ----
+  EW.handleInput = function (game) {
+    const I = EW.Input;
+    if (game.state === 'title') {
+      if (I.hit('Enter') || I.mouse.clicked) { game.state = 'playing'; EW.Sound.ensure(); EW.Sound.click(); }
+      return;
+    }
+    if (game.state === 'won' || game.state === 'lost') {
+      if (I.hit('r') || I.hit('Enter')) EW.resetGame(game);
+      return;
+    }
+    if (I.hit('p')) {
+      game.state = game.state === 'paused' ? 'playing' : 'paused';
+      return;
+    }
+    if (game.state === 'paused') return;
+    if (I.hit('m')) EW.Sound.toggleMute();
+    if (I.hit('e')) EW.doContextAction(game);
+    if (I.hit('q')) EW.eatBerry(game);
+    if (I.hit(' ')) { EW.swingStick(game); game.stats.swings++; }
+    if (I.mouse.clicked) {
+      // Clicking the sound toggle mutes/unmutes.
+      if (EW.Input.mouse.x >= CFG.W - 108 && EW.Input.mouse.x <= CFG.W - 14 &&
+          EW.Input.mouse.y >= CFG.H - 82 && EW.Input.mouse.y <= CFG.H - 60) {
+        EW.Sound.toggleMute();
+        return;
+      }
+      // Clicking the hotbar selects a building; clicking the scene places it.
+      if (EW.Input.mouse.y > CFG.H - 50) {
+        const firstX = CFG.W - 14 - (86 + 6) * 6 + 6;
+        const idx = Math.floor((EW.Input.mouse.x - firstX) / 92);
+        if (idx >= 0 && idx < 6) EW.Input.buildIndex = idx;
+      } else {
+        EW.tryBuild(game);
+      }
+    }
+    if (I.hit('x')) EW.demolishNearest(game);
+  };
+
+  // ---- staged scenes for screenshots (?shot=...) ----
+  EW.stageShot = function (game, shot) {
+    game.staged = true;
+    game.state = 'playing';
+    const p = game.player;
+    const give = (w, s, b) => { p.inv.wood = w; p.inv.stone = s; p.inv.berry = b; };
+    const buildAt = (kind, x, y, vertical) => {
+      const b = EW.createBuilding(kind, x, y, vertical);
+      b.born = 0;
+      game.buildings.push(b);
+      return b;
+    };
+    if (shot === 'day') {
+      game.clock.t = 20;
+      const bush = game.world.bushes[0];
+      p.x = bush.x + 40; p.y = bush.y + 10;
+      give(4, 2, 1);
+    } else if (shot === 'night') {
+      game.clock.t = 60 + 10 + 12;
+      EW.tickClock(game.clock, 0);
+      buildAt('campfire', 640, 420);
+      EW.spawnNightWolves(game, 1);
+      const w = game.wolves[0];
+      w.x = 760; w.y = 480; w.state = 'stalk';
+      p.x = 620; p.y = 430;
+      give(6, 4, 3);
+    } else if (shot === 'build') {
+      game.clock.t = 25;
+      buildAt('campfire', 640, 420);
+      buildAt('shelter', 540, 330);
+      buildAt('wall', 700, 470, false);
+      buildAt('chest', 590, 480);
+      p.x = 640; p.y = 470;
+      give(9, 6, 4);
+      game.toast = 'Campfire built'; game.toastT = 5;
+    } else if (shot === 'dawn') {
+      game.clock.t = 60 + 10 + 40 + 4;
+      EW.tickClock(game.clock, 0);
+      buildAt('campfire', 640, 420);
+      p.x = 620; p.y = 440;
+      give(5, 3, 2);
+    } else if (shot === 'rain') {
+      game.clock.t = 120 + 60 + 10 + 15;
+      EW.tickClock(game.clock, 0);
+      buildAt('campfire', 640, 420);
+      buildAt('shelter', 545, 335);
+      buildAt('wall', 700, 470, false);
+      buildAt('wall', 700, 400, true);
+      EW.spawnNightWolves(game, 2);
+      const w0 = game.wolves[0], w1 = game.wolves[1];
+      w0.x = 760; w0.y = 500; w0.state = 'windup'; w0.windupT = 999; // hold the telegraph for the shot
+      w1.x = 520; w1.y = 540; w1.state = 'stalk';
+      p.x = 620; p.y = 435;
+      give(7, 4, 2);
+      EW.Sound.setRain(true);
+    } else if (shot === 'snow') {
+      game.clock.t = 240 + 60 + 10 + 18;
+      EW.tickClock(game.clock, 0);
+      buildAt('campfire', 610, 430);
+      buildAt('signal', 690, 380);
+      game.signalLit = true;
+      buildAt('shelter', 530, 340);
+      buildAt('chest', 580, 490);
+      buildAt('trap', 740, 500);
+      buildAt('trap', 540, 520);
+      buildAt('wall', 700, 540, false);
+      buildAt('wall', 760, 460, true);
+      EW.spawnNightWolves(game, 3);
+      const w0 = game.wolves[0], w1 = game.wolves[1], w2 = game.wolves[2];
+      w0.x = 780; w0.y = 500; w0.state = 'windup'; w0.windupT = 999;
+      w1.x = 500; w1.y = 520; w1.state = 'stalk';
+      w2.x = 820; w2.y = 330; w2.state = 'stalk';
+      p.x = 615; p.y = 445;
+      p.hp = 86; p.hunger = 65; p.warmth = 67;
+      give(6, 3, 2);
+    }
+  };
+
+  // ---- self-test ----
+  EW.runSelftest = function (game) {
+    const checks = [];
+    const check = (name, fn) => {
+      EW.resetGame(game);
+      game.state = 'playing';
+      try {
+        const ok = fn();
+        checks.push({ name: name, ok: !!ok });
+      } catch (e) {
+        checks.push({ name: name, ok: false, error: String(e && e.message || e) });
+      }
+    };
+    const stepN = (n, dt) => { for (let i = 0; i < n; i++) EW.step(game, dt || 0.1); };
+    const nearNode = (kind) => {
+      const nodes = kind === 'tree' ? game.world.trees : kind === 'rock' ? game.world.rocks : game.world.bushes;
+      const n = nodes.find((x) => x.amount > 0) || nodes[0];
+      game.player.x = n.x + n.r + 20; game.player.y = n.y;
+      return n;
+    };
+    const giveRes = (w, s, b) => { game.player.inv.wood = w; game.player.inv.stone = s; game.player.inv.berry = b; };
+    const setClock = (t) => { game.clock.t = t; EW.tickClock(game.clock, 0); };
+
+    check('world has nodes', () => game.world.trees.length > 10 && game.world.rocks.length > 5 && game.world.bushes.length > 5);
+    check('pond placed', () => game.world.pond.rx > 50 && game.world.pond.x > 500);
+    check('player moves right', () => {
+      const x0 = game.player.x;
+      EW.Input.keys.d = true; EW.movePlayer(game, 0.5); EW.Input.keys.d = false;
+      return game.player.x > x0;
+    });
+    check('gather gives a berry', () => {
+      nearNode('bush');
+      const before = game.player.inv.berry;
+      EW.doContextAction(game);
+      return game.player.inv.berry === before + 1;
+    });
+    check('eat restores hunger', () => {
+      game.player.inv.berry = 2; game.player.hunger = 50;
+      EW.eatBerry(game);
+      return game.player.hunger > 50;
+    });
+    check('campfire builds', () => {
+      giveRes(5, 5, 0); EW.Input.buildIndex = 0;
+      EW.Input.mouse.x = game.player.x + 50; EW.Input.mouse.y = game.player.y;
+      return !!EW.tryBuild(game) && game.buildings.some((b) => b.kind === 'campfire');
+    });
+    check('wall builds', () => {
+      giveRes(6, 0, 0); EW.Input.buildIndex = 1;
+      EW.Input.mouse.x = game.player.x + 60; EW.Input.mouse.y = game.player.y + 20;
+      return !!EW.tryBuild(game) && game.buildings.some((b) => b.kind === 'wall');
+    });
+    check('clock reaches night', () => {
+      setClock(75);
+      return game.clock.phase === 'night';
+    });
+    check('wolf closes in at night', () => {
+      setClock(75);
+      EW.spawnNightWolves(game, 1);
+      const w = game.wolves[0];
+      const d0 = EW.dist(w.x, w.y, game.player.x, game.player.y);
+      stepN(60, 0.2);
+      return EW.dist(w.x, w.y, game.player.x, game.player.y) < d0;
+    });
+    check('wolf bite hurts', () => {
+      setClock(75);
+      EW.spawnNightWolves(game, 1);
+      const w = game.wolves[0];
+      w.x = game.player.x + 30; w.y = game.player.y; w.state = 'lunge';
+      w.vx = -100; w.vy = 0; w.biteCd = 0;
+      const hp0 = game.player.hp;
+      stepN(5, 0.1);
+      return game.player.hp < hp0;
+    });
+    check('swing drives the wolf back', () => {
+      setClock(75);
+      EW.spawnNightWolves(game, 1);
+      const w = game.wolves[0];
+      w.x = game.player.x + 50; w.y = game.player.y; w.state = 'stalk';
+      const d0 = EW.dist(w.x, w.y, game.player.x, game.player.y);
+      game.player.swingCd = 0;
+      EW.swingStick(game);
+      return EW.dist(w.x, w.y, game.player.x, game.player.y) > d0;
+    });
+    check('wolf telegraphs its attack', () => {
+      setClock(75);
+      EW.spawnNightWolves(game, 1);
+      const w = game.wolves[0];
+      w.x = game.player.x + 120; w.y = game.player.y; w.state = 'stalk'; w.biteCd = 0;
+      stepN(5, 0.1);
+      return w.state === 'windup' || w.state === 'lunge';
+    });
+    check('clear spot found for vertical wall', () => {
+      giveRes(6, 0, 0);
+      EW.Input.buildIndex = 1; EW.Input.wallVertical = true;
+      EW.Input.mouse.x = game.player.x + 60; EW.Input.mouse.y = game.player.y;
+      return EW.spotValid(game, EW.ghostSpot(game)).ok;
+    });
+    check('vertical wall builds', () => {
+      giveRes(6, 0, 0);
+      EW.Input.buildIndex = 1; EW.Input.wallVertical = true;
+      EW.Input.mouse.x = game.player.x + 60; EW.Input.mouse.y = game.player.y;
+      const b = EW.tryBuild(game);
+      return !!b && b.vertical && EW.buildingSize(b).w === 18 && EW.buildingSize(b).h === 68;
+    });
+    check('vertical wall blocks', () => {
+      giveRes(6, 0, 0);
+      EW.Input.buildIndex = 1; EW.Input.wallVertical = true;
+      EW.Input.mouse.x = game.player.x + 40; EW.Input.mouse.y = game.player.y;
+      EW.tryBuild(game);
+      const x0 = game.player.x;
+      EW.Input.keys.d = true;
+      for (let i = 0; i < 10; i++) EW.movePlayer(game, 0.05);
+      EW.Input.keys.d = false;
+      return game.player.x < x0 + 40;
+    });
+    check('hunger drains', () => {
+      const h0 = game.player.hunger;
+      stepN(20, 0.5);
+      return game.player.hunger < h0;
+    });
+    check('berries regrow at dawn', () => {
+      game.world.bushes.forEach((b) => { b.amount = 0; });
+      EW.regrowAtDawn(game.world);
+      return game.world.bushes.every((b) => b.amount === b.max);
+    });
+    check('warmth drains at night', () => {
+      setClock(75);
+      const w0 = game.player.warmth;
+      stepN(20, 0.5);
+      return game.player.warmth < w0;
+    });
+    check('fire restores warmth', () => {
+      setClock(75);
+      giveRes(5, 5, 0); EW.Input.buildIndex = 0;
+      EW.Input.mouse.x = game.player.x + 50; EW.Input.mouse.y = game.player.y;
+      EW.tryBuild(game);
+      game.player.warmth = 40; game.player.hunger = 80;
+      stepN(20, 0.5);
+      return game.player.warmth > 40;
+    });
+    check('night 2 weather is rain', () => {
+      setClock(120 + 75);
+      return game.clock.weather === 'rain' && game.clock.night === 2;
+    });
+    check('clear spot found for shelter', () => {
+      giveRes(8, 0, 0);
+      EW.Input.buildIndex = 2;
+      EW.Input.mouse.x = game.player.x + 60; EW.Input.mouse.y = game.player.y;
+      return EW.spotValid(game, EW.ghostSpot(game)).ok;
+    });
+    check('shelter builds', () => {
+      giveRes(8, 0, 0); EW.Input.buildIndex = 2;
+      EW.Input.mouse.x = game.player.x + 60; EW.Input.mouse.y = game.player.y;
+      return !!EW.tryBuild(game) && game.buildings.some((b) => b.kind === 'shelter');
+    });
+    check('shelter restores warmth in rain', () => {
+      setClock(120 + 75);
+      giveRes(8, 0, 0); EW.Input.buildIndex = 2;
+      EW.Input.mouse.x = game.player.x + 60; EW.Input.mouse.y = game.player.y;
+      const b = EW.tryBuild(game);
+      game.player.x = b.x; game.player.y = b.y;
+      game.player.warmth = 40; game.player.hunger = 80;
+      stepN(20, 0.5);
+      return game.player.warmth > 40;
+    });
+    check('trap builds', () => {
+      giveRes(5, 5, 0); EW.Input.buildIndex = 3;
+      EW.Input.mouse.x = game.player.x + 60; EW.Input.mouse.y = game.player.y;
+      return !!EW.tryBuild(game) && game.buildings.some((b) => b.kind === 'trap');
+    });
+    check('trap hurts the wolf', () => {
+      setClock(75);
+      giveRes(5, 5, 0); EW.Input.buildIndex = 3;
+      EW.Input.mouse.x = game.player.x + 60; EW.Input.mouse.y = game.player.y;
+      const b = EW.tryBuild(game);
+      EW.spawnNightWolves(game, 1);
+      const w = game.wolves[0];
+      w.x = b.x; w.y = b.y; w.state = 'stalk';
+      const hp0 = w.hp;
+      stepN(5, 0.1);
+      return w.hp < hp0;
+    });
+    check('chest builds', () => {
+      giveRes(6, 4, 0); EW.Input.buildIndex = 4;
+      EW.Input.mouse.x = game.player.x + 60; EW.Input.mouse.y = game.player.y;
+      return !!EW.tryBuild(game) && game.buildings.some((b) => b.kind === 'chest');
+    });
+    check('chest raises carry cap', () => {
+      const before = EW.caps(game).wood;
+      giveRes(6, 4, 0); EW.Input.buildIndex = 4;
+      EW.Input.mouse.x = game.player.x + 60; EW.Input.mouse.y = game.player.y;
+      EW.tryBuild(game);
+      return EW.caps(game).wood === before + CFG.CHEST_BONUS.wood;
+    });
+    check('pockets fill at the cap', () => {
+      game.player.inv.wood = EW.caps(game).wood;
+      nearNode('tree');
+      const before = game.player.inv.wood;
+      EW.doContextAction(game);
+      return game.player.inv.wood === before;
+    });
+    check('repair mends a wall', () => {
+      giveRes(10, 0, 0); EW.Input.buildIndex = 1;
+      EW.Input.mouse.x = game.player.x + 60; EW.Input.mouse.y = game.player.y;
+      const b = EW.tryBuild(game);
+      b.durability = 20;
+      game.player.x = b.x; game.player.y = b.y + 40;
+      EW.doContextAction(game);
+      return b.durability > 20;
+    });
+    check('demolish removes the wall', () => {
+      giveRes(6, 0, 0); EW.Input.buildIndex = 1;
+      EW.Input.mouse.x = game.player.x + 60; EW.Input.mouse.y = game.player.y;
+      EW.tryBuild(game);
+      EW.demolishNearest(game);
+      return !game.buildings.some((b) => b.kind === 'wall');
+    });
+    check('demolish refunds half the wood', () => {
+      giveRes(6, 0, 0); EW.Input.buildIndex = 1;
+      EW.Input.mouse.x = game.player.x + 60; EW.Input.mouse.y = game.player.y;
+      EW.tryBuild(game);
+      const before = game.player.inv.wood;
+      EW.demolishNearest(game);
+      return game.player.inv.wood === before + Math.floor(CFG.COSTS.wall.wood * CFG.BUILD.demolishRefund);
+    });
+    check('day 3 weather is overcast', () => {
+      setClock(240 + 10);
+      return game.clock.weather === 'overcast' && game.clock.cycle === 2;
+    });
+    check('signal fire builds on night 3', () => {
+      setClock(240 + 75);
+      giveRes(10, 6, 0); EW.Input.buildIndex = 5;
+      EW.Input.mouse.x = game.player.x + 60; EW.Input.mouse.y = game.player.y;
+      return !!EW.tryBuild(game) && game.buildings.some((b) => b.kind === 'signal');
+    });
+    check('signal fire lit counts as win', () => {
+      setClock(240 + 75);
+      giveRes(10, 6, 0); EW.Input.buildIndex = 5;
+      EW.Input.mouse.x = game.player.x + 60; EW.Input.mouse.y = game.player.y;
+      EW.tryBuild(game);
+      game.signalLit = true;
+      // Step through the dawn that ends night 3 (t=350) rather than jumping past it.
+      setClock(349);
+      stepN(10, 0.2);
+      return game.state === 'won';
+    });
+    check('fire does not out-heal starvation', () => {
+      setClock(75);
+      giveRes(5, 5, 0); EW.Input.buildIndex = 0;
+      EW.Input.mouse.x = game.player.x + 50; EW.Input.mouse.y = game.player.y;
+      EW.tryBuild(game);
+      game.player.hunger = 0; game.player.hp = 60; game.player.warmth = 80;
+      stepN(20, 0.5);
+      return game.player.hp < 60;
+    });
+    check('night 3 weather is snow', () => {
+      setClock(240 + 75);
+      return game.clock.weather === 'snow' && game.clock.night === 3;
+    });
+    check('night 3 sends three wolves', () => {
+      setClock(240 + 75);
+      EW.spawnNightWolves(game, 3);
+      return game.wolves.length === 3;
+    });
+    check('restart works', () => {
+      game.state = 'lost';
+      EW.resetGame(game);
+      return game.state === 'playing' && game.player.hp === 100 && game.buildings.length === 0;
+    });
+
+    const passed = checks.filter((c) => c.ok).length;
+    return { passed: passed, total: checks.length, checks: checks, ok: passed === checks.length };
+  };
+
+  // ---- boot ----
+  EW.boot = function () {
+    const params = new URLSearchParams(window.location.search);
+    const seed = Number(params.get('seed') || 1);
+    const game = EW.createGame(seed);
+    game.ff = Number(params.get('ff') || 1) || 1;
+    const canvas = document.getElementById('game');
+    const ctx = canvas.getContext('2d');
+    EW.Input.attach(canvas, () => EW.Sound.ensure());
+
+    const shot = params.get('shot');
+    if (shot) EW.stageShot(game, shot);
+
+    window.__emberwood = {
+      game: game, version: 'long-night-rebuild-1',
+      selftest: null,
+      state: () => ({ state: game.state, hp: game.player.hp, hunger: game.player.hunger, warmth: game.player.warmth, night: game.clock.night, phase: game.clock.phase, buildings: game.buildings.length, wolves: game.wolves.length }),
+    };
+
+    if (params.get('selftest') === '1') {
+      const result = EW.runSelftest(game);
+      window.__emberwood.selftest = result;
+      // Draw the result on the canvas for the test runner to read.
+      const drawResult = () => {
+        ctx.fillStyle = '#111';
+        ctx.fillRect(0, 0, CFG.W, CFG.H);
+        ctx.fillStyle = result.ok ? '#7fd67f' : '#ff8a7a';
+        ctx.font = 'bold 28px sans-serif';
+        ctx.textAlign = 'center';
+        ctx.fillText(result.ok ? 'SELFTEST PASS' : 'SELFTEST FAIL', CFG.W / 2, 60);
+        ctx.font = '16px monospace';
+        ctx.textAlign = 'left';
+        result.checks.forEach((c, i) => {
+          ctx.fillStyle = c.ok ? '#b8e6a0' : '#ff9a8a';
+          ctx.fillText((c.ok ? 'PASS ' : 'FAIL ') + c.name + (c.error ? ' — ' + c.error : ''), 40, 100 + i * 20);
+        });
+        document.title = 'SELFTEST ' + (result.ok ? 'PASS' : 'FAIL') + ' :: ' + result.checks.map((c) => (c.ok ? 'PASS ' : 'FAIL ') + c.name).join(' | ');
+      };
+      drawResult();
+      return;
+    }
+
+    let last = performance.now();
+    const frame = (now) => {
+      const rawDt = Math.min(0.05, (now - last) / 1000);
+      last = now;
+      EW.handleInput(game);
+      if (game.state === 'playing') EW.step(game, rawDt * game.ff);
+      EW.render(ctx, game, game.time);
+      EW.Input.endFrame();
+      requestAnimationFrame(frame);
+    };
+    requestAnimationFrame(frame);
+  };
+
+  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', EW.boot);
+  else EW.boot();
+})(window.EW = window.EW || {});
+
+</script>
+</body>
+</html>
