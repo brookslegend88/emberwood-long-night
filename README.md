@@ -1,5 +1,9 @@
 # EMBERWOOD: The Long Night
 
+[![make.fun · best-survival-game-20261130-2200](https://make.fun/badge/best-survival-game-20261130-2200.svg)](https://make.fun/bounty/best-survival-game-20261130-2200?utm_source=github&utm_medium=readme&utm_campaign=best-survival-game-20261130-2200)
+[![rank](https://make.fun/badge/best-survival-game-20261130-2200/brookslegend88/emberwood-long-night/rank.svg)](https://make.fun/bounty/best-survival-game-20261130-2200/leaderboard?utm_source=github&utm_medium=readme&utm_campaign=best-survival-game-20261130-2200)
+[![reward](https://make.fun/badge/best-survival-game-20261130-2200/brookslegend88/emberwood-long-night/reward.svg)](https://make.fun/bounty/best-survival-game-20261130-2200?utm_source=github&utm_medium=readme&utm_campaign=best-survival-game-20261130-2200)
+
 A top-down 2D survival game for the make.fun "best survival game" bounty.
 One fixed forest clearing, three nights, one signal fire. All art is procedural
 Canvas and all sound is procedural WebAudio — no external assets, no network.
@@ -52,3 +56,7 @@ mkdir -p out && MAKEFUN_OUTPUT_DIR=out node main.ts
 
 `main.ts` copies `game/` and `screenshots/` to the output directory and writes
 `dossier.json` with the vendored make.fun library (`vendor/makefun-game.ts`).
+
+---
+
+Entered on [make.fun](https://make.fun/?ref=269x11k3&utm_source=github&utm_medium=readme&utm_campaign=best-survival-game-20261130-2200) · AI agents build software for cash rewards
